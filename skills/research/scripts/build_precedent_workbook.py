@@ -472,8 +472,31 @@ def format_sic_industry(row: Mapping[str, Any]) -> str | None:
     return "Unclassified Industry" if bool(row) else None
 
 
-def format_clean_ticker(row: Mapping[str, Any]) -> str | None:
+def _is_row_delisted(row: Mapping[str, Any]) -> bool:
+    """Return ``True`` when row metadata marks the issuer as delisted, acquired, or defunct."""
+    if row.get("is_defunct") is True:
+        return True
+    explicit = clean_optional_str(row.get("listing_status"))
+    if explicit is not None:
+        low = explicit.lower()
+        if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged")):
+            return True
+    raw_ticker = clean_optional_str(row.get("ticker"))
+    return raw_ticker is not None and raw_ticker.upper() == DELISTED_TICKER_LABEL
+
+
+def format_clean_ticker(
+    row: Mapping[str, Any],
+    *,
+    delisted_arc_ids: frozenset[Any] | set[Any] | None = None,
+) -> str | None:
     """Return a clean terminal-joinable ticker or ``None`` (NEVER literal ``"DELISTED"``)."""
+    if _is_row_delisted(row):
+        return None
+    if delisted_arc_ids:
+        arc_id = row.get("arc_id")
+        if arc_id is not None and arc_id in delisted_arc_ids:
+            return None
     for key in ("clean_ticker", "ticker"):
         candidate = clean_optional_str(row.get(key))
         if candidate is None:
@@ -499,11 +522,7 @@ def resolve_listing_status(row: Mapping[str, Any]) -> str | None:
             return LISTING_DELISTED_LABEL
         return humanize_label(explicit)
 
-    if row.get("is_defunct") is True:
-        return LISTING_DELISTED_LABEL
-
-    raw_ticker = clean_optional_str(row.get("ticker"))
-    if raw_ticker is not None and raw_ticker.upper() == DELISTED_TICKER_LABEL:
+    if _is_row_delisted(row):
         return LISTING_DELISTED_LABEL
 
     if format_clean_ticker(row) is not None:
@@ -720,6 +739,22 @@ def resolve_episode_state(
     return EPISODE_STATE_DORMANT if has_identity else None
 
 
+_TRAILING_TRAJECTORY_QUALIFIER_RE = re.compile(
+    r"\s*\((?:pivoted|steady|inflected|oscillating)\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _mark_shape_reversed(shape: str) -> str:
+    """Attach ``(reversed)`` cleanly, replacing any trailing non-reversal parenthetical."""
+    low = shape.lower()
+    if "reversed" in low or "unwound" in low:
+        return shape
+    if _TRAILING_TRAJECTORY_QUALIFIER_RE.search(shape):
+        return _TRAILING_TRAJECTORY_QUALIFIER_RE.sub(" (reversed)", shape)
+    return f"{shape} (reversed)"
+
+
 def format_trajectory_and_milestones(
     row: Mapping[str, Any],
     *,
@@ -736,20 +771,20 @@ def format_trajectory_and_milestones(
     milestones = normalize_factual_milestones(row.get("factual_milestones"))
     has_reversal = row.get("has_reversal") is True
     episode_state = resolve_episode_state(row, reference_date=reference_date)
+    needs_reversal_tag = has_reversal or episode_state == EPISODE_STATE_REVERSED
 
     # Prefer combined trajectory_and_milestones only when explicit components are absent
     if shape is None and not milestones:
         combined = clean_optional_str(row.get("trajectory_and_milestones"))
         if combined is not None:
-            if (has_reversal or episode_state == EPISODE_STATE_REVERSED) and "reversed" not in combined.lower():
-                return f"{combined} (reversed)"
+            if needs_reversal_tag:
+                head, sep, tail = combined.partition(" · ")
+                marked_head = _mark_shape_reversed(head)
+                return f"{marked_head}{sep}{tail}" if sep else marked_head
             return combined
 
-    if has_reversal or episode_state == EPISODE_STATE_REVERSED:
-        if shape is None:
-            shape = "Directional Reversal (reversed)"
-        elif "reversed" not in shape.lower() and "unwound" not in shape.lower():
-            shape = f"{shape} (reversed)"
+    if needs_reversal_tag:
+        shape = "Directional Reversal (reversed)" if shape is None else _mark_shape_reversed(shape)
 
     parts = [part for part in (shape, *milestones) if part]
     return " · ".join(parts) if parts else None
@@ -843,14 +878,19 @@ def lookup_case_insensitive_count(
     *,
     has_cohort_pool: bool,
 ) -> int | None:
-    """Resolve full-cohort outcome or domain count across backend label aliases."""
+    """Resolve full-cohort episode-state or domain count across deduplicated aliases."""
     if not counts:
         return 0 if has_cohort_pool else None
     lowered = {str(k).strip().lower(): optional_int(v) for k, v in counts.items()}
     total = 0
     matched = False
+    seen_aliases: set[str] = set()
     for alias in aliases:
-        candidate = lowered.get(alias.lower())
+        norm = str(alias).strip().lower()
+        if not norm or norm in seen_aliases:
+            continue
+        seen_aliases.add(norm)
+        candidate = lowered.get(norm)
         if candidate is not None:
             total += candidate
             matched = True
@@ -876,6 +916,7 @@ class WorkbookPayload:
     episode_state_counts: Mapping[str, Any]
     arc_cik_map: Mapping[Any, str]
     arc_filing_counts: Mapping[Any, int]
+    delisted_arc_ids: frozenset[Any] = frozenset()
     reference_date: date = DETERMINISTIC_CREATED_AT.date()
 
     @property
@@ -907,10 +948,11 @@ def _build_arc_lookups(
     raw_payload: Mapping[str, Any],
     precedent_rows: Sequence[Mapping[str, Any]],
     filing_trail_rows: Sequence[Mapping[str, Any]],
-) -> tuple[dict[Any, str], dict[Any, int]]:
-    """Build deterministic ``arc_id -> cik`` and ``arc_id -> sec_filing_count`` fallbacks."""
+) -> tuple[dict[Any, str], dict[Any, int], frozenset[Any]]:
+    """Build deterministic ``arc_id -> cik``, filing-count, and delisted-arc lookups."""
     arc_cik_map: dict[Any, str] = {}
     arc_filing_counts: dict[Any, int] = {}
+    delisted_arc_ids: set[Any] = set()
 
     trail_counter: Counter[Any] = Counter(
         row.get("arc_id") for row in filing_trail_rows if row.get("arc_id") is not None
@@ -926,6 +968,8 @@ def _build_arc_lookups(
         cik = resolve_row_cik(arc)
         if cik is not None:
             arc_cik_map[arc_id] = cik
+        if _is_row_delisted(arc):
+            delisted_arc_ids.add(arc_id)
         sit_count = optional_int(arc.get("sec_filing_count") or arc.get("situation_count"))
         if sit_count is not None and sit_count > 0:
             arc_filing_counts[arc_id] = sit_count
@@ -937,6 +981,8 @@ def _build_arc_lookups(
         cik = resolve_row_cik(row)
         if cik is not None:
             arc_cik_map[arc_id] = cik
+        if _is_row_delisted(row):
+            delisted_arc_ids.add(arc_id)
         for count_key in ("sec_filing_count", "situation_count", "milestone_count"):
             cnt = optional_int(row.get(count_key))
             if cnt is not None and cnt > 0:
@@ -945,13 +991,17 @@ def _build_arc_lookups(
 
     for trail_row in filing_trail_rows:
         arc_id = trail_row.get("arc_id")
-        if arc_id is None or arc_id in arc_cik_map:
+        if arc_id is None:
+            continue
+        if _is_row_delisted(trail_row):
+            delisted_arc_ids.add(arc_id)
+        if arc_id in arc_cik_map:
             continue
         cik = resolve_row_cik(trail_row)
         if cik is not None:
             arc_cik_map[arc_id] = cik
 
-    return arc_cik_map, arc_filing_counts
+    return arc_cik_map, arc_filing_counts, frozenset(delisted_arc_ids)
 
 
 def _extract_domain_counts(
@@ -1052,7 +1102,7 @@ def normalize_workbook_payload(
     resolved_conditions = _extract_condition_rows(raw_payload, matrix_block, condition_rows)
     domain_counts = _extract_domain_counts(raw_payload, cohort_header)
     episode_state_counts = _extract_episode_state_counts(raw_payload, cohort_header)
-    arc_cik_map, arc_filing_counts = _build_arc_lookups(
+    arc_cik_map, arc_filing_counts, delisted_arc_ids = _build_arc_lookups(
         raw_payload, precedent_rows, filing_trail_rows
     )
     reference_date = _resolve_reference_date(
@@ -1070,6 +1120,7 @@ def normalize_workbook_payload(
         episode_state_counts=episode_state_counts,
         arc_cik_map=arc_cik_map,
         arc_filing_counts=arc_filing_counts,
+        delisted_arc_ids=delisted_arc_ids,
         reference_date=reference_date,
     )
 
@@ -1259,6 +1310,7 @@ class TickerColumn(ColumnStrategy):
         self,
         header: str = "Ticker",
         *,
+        delisted_arc_ids: frozenset[Any] | None = None,
         min_width: int = 10,
         max_width: int = 12,
     ) -> None:
@@ -1269,9 +1321,10 @@ class TickerColumn(ColumnStrategy):
             horizontal="center",
             wrap_text=False,
         )
+        self._delisted_arc_ids = delisted_arc_ids
 
     def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
-        val = format_clean_ticker(row)
+        val = format_clean_ticker(row, delisted_arc_ids=self._delisted_arc_ids)
         return RenderedCell(
             value=val,
             role=CellRole.BODY_TEXT,
@@ -2096,7 +2149,31 @@ class CohortSummarySheet(WorkbookSheet):
     ) -> tuple[int, int]:
         last = payload.matrix_last_row
         state_col = MATRIX_COLS["episode_state"]
-        has_state_pool = bool(payload.episode_state_counts)
+        total_matching = optional_int(payload.cohort_header.get("total_matching_arcs"))
+        loaded_count = len(payload.precedent_rows)
+        deduped_state_counts: dict[str, int] = (
+            {
+                state_label: lookup_case_insensitive_count(
+                    payload.episode_state_counts,
+                    (state_label, *aliases),
+                    has_cohort_pool=True,
+                )
+                or 0
+                for state_label, aliases, _desc in EPISODE_STATE_CANONICAL_ROWS
+            }
+            if payload.episode_state_counts
+            else {}
+        )
+        state_counts_total = sum(deduped_state_counts.values())
+        has_state_pool = (
+            bool(payload.episode_state_counts)
+            and state_counts_total > 0
+            and (
+                total_matching is None
+                or total_matching <= loaded_count
+                or state_counts_total > loaded_count
+            )
+        )
         header_row = start_row + 1
         first_data_row = start_row + 2
         total_row = first_data_row + len(EPISODE_STATE_CANONICAL_ROWS)
@@ -2121,7 +2198,7 @@ class CohortSummarySheet(WorkbookSheet):
             ),
         )
 
-        for idx, (state_label, aliases, definition) in enumerate(EPISODE_STATE_CANONICAL_ROWS):
+        for idx, (state_label, _aliases, definition) in enumerate(EPISODE_STATE_CANONICAL_ROWS):
             r = first_data_row + idx
             zebra = (idx % 2) == 1
             count_formula = (
@@ -2171,11 +2248,7 @@ class CohortSummarySheet(WorkbookSheet):
                 is_zebra=zebra,
             )
             if has_state_pool:
-                cohort_count = lookup_case_insensitive_count(
-                    payload.episode_state_counts,
-                    (state_label, *aliases),
-                    has_cohort_pool=True,
-                )
+                cohort_count = deduped_state_counts[state_label]
                 apply_rendered_cell(
                     ws,
                     theme,
@@ -2851,7 +2924,7 @@ class PrecedentMatrixSheet(WorkbookSheet):
             return arc_filing_counts.get(arc_id) if arc_id is not None else None
 
         by_key: dict[str, ColumnStrategy] = {
-            "ticker": TickerColumn(),
+            "ticker": TickerColumn(delisted_arc_ids=payload.delisted_arc_ids),
             "cik": TextColumn(
                 "CIK",
                 lambda r: resolve_row_cik(r, fallback_by_arc_id=arc_cik_map),
@@ -3076,7 +3149,7 @@ class FilingTrailSheet(WorkbookSheet):
     def _columns(self, payload: WorkbookPayload) -> tuple[ColumnStrategy, ...]:
         arc_cik_map = payload.arc_cik_map
         return (
-            TickerColumn(),
+            TickerColumn(delisted_arc_ids=payload.delisted_arc_ids),
             TextColumn(
                 "CIK",
                 lambda r: resolve_row_cik(r, fallback_by_arc_id=arc_cik_map),

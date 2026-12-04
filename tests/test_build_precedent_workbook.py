@@ -421,6 +421,143 @@ def test_ping_pong_trajectory_compression_and_reversal_guarantee() -> None:
     formatted = bpw.format_trajectory_and_milestones(row_with_reversal)
     assert formatted == "Expansion → Defensive (reversed) · 8-K 2.05 Restructuring"
 
+    # Regression: never stack double parentheticals like "(pivoted) (reversed)" or "(steady) (reversed)"
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {"trajectory_shape": "Expansion → Pivot (pivoted)", "has_reversal": True}
+        )
+        == "Expansion → Pivot (reversed)"
+    )
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {"trajectory_shape": "Pivot (steady)", "episode_state": "Reversed / Unwound"}
+        )
+        == "Pivot (reversed)"
+    )
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {"trajectory_shape": "Expansion → Contraction (oscillating)", "has_reversal": True}
+        )
+        == "Expansion → Contraction (reversed)"
+    )
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {
+                "trajectory_and_milestones": "Pivot (steady) · 8-K 2.05 Restructuring",
+                "has_reversal": True,
+            }
+        )
+        == "Pivot (reversed) · 8-K 2.05 Restructuring"
+    )
+
+
+def test_episode_state_counts_dedup_and_loaded_subset_guard() -> None:
+    # Exact deduplication check: passing state_label + aliases must NEVER double counts
+    raw_counts = {"Reversed / Unwound": 9, "Active (<12m)": 5, "Dormant (>12m)": 1}
+    assert (
+        bpw.lookup_case_insensitive_count(
+            raw_counts,
+            ("Active (<12m)", "active (<12m)", "active"),
+            has_cohort_pool=True,
+        )
+        == 5
+    )
+
+    # Full-cohort counts (> loaded_count) render exact deduplicated values in Col D
+    full_wb = bpw.compile_precedent_workbook(_sample_anchor_payload(include_state_counts=True))
+    cs_full = full_wb["Cohort Summary"]
+    assert cs_full["D12"].value == "Full Cohort Cases"
+    assert [cs_full[f"D{r}"].value for r in range(13, 19)] == [42, 45, 19, 12, 8, 14]
+
+    # Live INTA repro: episode_state_counts only sums to loaded_count (6) while total_matching_arcs=154
+    loaded_only_payload = _sample_anchor_payload(include_state_counts=False)
+    loaded_only_payload["matrix_export"]["cohort_header"]["total_matching_arcs"] = 154
+    loaded_only_payload["matrix_export"]["cohort_header"]["episode_state_counts"] = {
+        "Active (<12m)": 2,
+        "Dormant (>12m)": 1,
+        "Reversed / Unwound": 2,
+        "Merged / Acquired": 1,
+    }
+    subset_wb = bpw.compile_precedent_workbook(loaded_only_payload)
+    cs_subset = subset_wb["Cohort Summary"]
+    assert cs_subset["D12"].value == "Factual Definition"
+    assert isinstance(cs_subset["D13"].value, str)
+    assert "12 months" in cs_subset["D13"].value
+
+
+def test_delisted_ticker_blanked_across_all_sheets_even_when_clean_ticker_set() -> None:
+    # Live CTXS repro: backend passed clean_ticker="CTXS" alongside listing_status="Delisted / Acquired"
+    ctxs_row = {
+        "arc_id": 777,
+        "ticker": "CTXS",
+        "clean_ticker": "CTXS",
+        "is_defunct": True,
+        "cik": "0000877890",
+        "listing_status": "Delisted / Acquired",
+        "company": "Citrix Systems, Inc.",
+        "sic_code": "7372",
+        "sic_industry": "Prepackaged Software",
+        "domain_label": "Direct Peer",
+        "start_date": "2019-10-01",
+        "end_date": "2022-09-30",
+        "case_label": "Subscription Transition",
+        "play_label": "pricing_strategy_change",
+        "vehicle_label": "m_and_a_transaction",
+        "catalyst_label": "cost_pressure",
+        "episode_state": "Merged / Acquired",
+        "trajectory_shape": "Expansion → Contraction (reversed)",
+        "has_reversal": True,
+        "factual_milestones": ["8-K 5.01 Change of Control"],
+        "outcome_summary": "Taken private by Vista/Elliott.",
+        "sec_filing_count": 4,
+    }
+    # Trail row intentionally omits listing_status/is_defunct to test arc_id delisted propagation
+    ctxs_trail = {
+        "arc_id": 777,
+        "ticker": "CTXS",
+        "clean_ticker": "CTXS",
+        "cik": "0000877890",
+        "company": "Citrix Systems, Inc.",
+        "case_label": "Subscription Transition",
+        "filing_date": "2022-09-30",
+        "form_and_section": "8-K | Item 5.01",
+        "factual_milestone": "8-K 5.01 Change of Control",
+        "stage_label": "Resolved",
+        "direction_label": "Contraction",
+        "action": "Completed take-private merger.",
+        "motivation": "De-lever privately.",
+        "accession_number": "0000877890-22-000081",
+        "sec_url": "https://www.sec.gov/Archives/edgar/data/877890/000087789022000081/ctxs-8k.htm",
+    }
+    ctxs_wire = {
+        "ticker": "CTXS",
+        "clean_ticker": "CTXS",
+        "listing_status": "Delisted / Acquired",
+        "cik": "0000877890",
+        "company": "Citrix Systems, Inc.",
+        "sic_industry": "Prepackaged Software",
+        "filing_date": "2022-09-30",
+        "form_and_section": "8-K | Item 5.01",
+        "stitch_state": "Mapped",
+        "play_label": "pricing_strategy_change",
+        "action": "Completed take-private merger.",
+        "motivation": "De-lever privately.",
+        "accession_number": "0000877890-22-000081",
+        "sec_url": "https://www.sec.gov/Archives/edgar/data/877890/000087789022000081/ctxs-8k.htm",
+    }
+    wb = bpw.compile_precedent_workbook(
+        {
+            "wire_rows": [ctxs_wire],
+            "precedent_rows": [ctxs_row],
+            "filing_trail_rows": [ctxs_trail],
+        }
+    )
+    assert wb["Precedent Matrix"]["A5"].value is None
+    assert wb["Precedent Matrix"]["B5"].value == "0000877890"
+    assert wb["Precedent Matrix"]["C5"].value == "Delisted / Acquired"
+    assert wb["SEC Filing Trail"]["A5"].value is None
+    assert wb["Disclosure Wire"]["A5"].value is None
+
 
 def test_resolve_episode_state_explicit_and_deterministic_fallback() -> None:
     ref = date(2026, 3, 15)
