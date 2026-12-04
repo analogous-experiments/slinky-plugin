@@ -26,28 +26,28 @@ Bundled via `.mcp.json` (`type: "http"`, `https://mcp.slinky.so/mcp`). All 12 to
 
 | Tool | Purpose |
 |------|---------|
-| `query_arcs_by_predicates` | Filter precedents by strategic mechanism, execution vehicle, catalyst, intent, or ticker (`output_mode`: `chat` / `workbook` / `deep`, optional matrix export) |
+| `query_arcs_by_predicates` | Filter precedents by strategic mechanism, execution vehicle, catalyst, intent, or ticker (`output_mode`: `chat` / `workbook` / `deep`, anchor coordinate inheritance, and optional matrix export) |
 | `query_situations_by_predicates` | Evidence-level SEC and news situations across 9 situation kinds and tickers |
 | `query_canonicals_by_predicates` | Supporting cohort index of recurring structural patterns ranked by matching case count |
 | `list_predicate_vocabulary` | Enumerate active `v3` controlled filter vocabularies and aliases |
-| `arc_finder` | Natural-language search for raw strategic situations (`action` + `motivation`) |
+| `arc_finder` | Natural-language search for raw strategic situations (`action` + `motivation`) with server-side query framing and relevance-ring ranking |
 | `get_arc_details` | Full episode record for 1 ID or a batch of up to 6 `arc_ids`: chronological filings, quotes, EDGAR links, and unpooled `FY` vs. standalone `Q` financials |
 | `search_canonical_patterns` | Natural-language search over recurring cross-industry strategic patterns (supporting cohort index alongside predicate queries) |
 | `find_pattern_exemplars` | Exemplar companies and documented filing trajectories for a structural pattern |
 | `get_situations_by_pattern` | Filing and news situations belonging to a pattern |
 | `get_company_history` | Unified multi-year strategic history for a company name or ticker |
-| `get_recent_news_situations` | Recent `T+1` SEC filing disclosures with procedural noise filtering and optional watchlist export |
+| `get_recent_news_situations` | Recent `T+1` SEC filing disclosures with procedural noise filtering, round-robin multi-ticker watchlist allocation, and optional wire export |
 | `search_company_pages` | Semantic search over archived company foundational pages |
 
 **Built-in MCP prompts:** `stress_test_company`, `precedent_cohort_sweep`, `watchlist_triage` (each supports `output_mode`: `chat` | `workbook` | `deep`).
 
 ### `/slinky:research` Skill
 
-[`skills/research/SKILL.md`](skills/research/SKILL.md) routes three analyst workflows—**`T+1` watchlist triage**, **company/deal stress tests**, and **cross-industry pattern sweeps**—with depth routing:
+[`skills/research/SKILL.md`](skills/research/SKILL.md) routes three analyst workflows—**`T+1` watchlist triage** (with round-robin per-ticker allocation and explicit `truncated` / `per_ticker_counts` metadata), **company/deal stress tests** (via a 2-step Query-Entry Cascade: copying matching anchor episode coordinates into `query_arcs_by_predicates`, or routing un-stitched/`T+0`/hypothetical moves through `arc_finder`), and **cross-industry pattern sweeps**—with depth routing:
 
 - **`chat` (default):** Fast inline prose and compact tables (no `.xlsx` or `.docx`).
 - **`deep` (opt-in):** Unpacks 2–4 contrasting precedents for a Condition Ledger, Negative Mappings, and Counterfactuals.
-- **`workbook` (opt-in):** Pairs an executive cover note with a **FactSet/Bloomberg/CapIQ-ready 4-tab `<slug>_precedent_comps.xlsx` Structural Precedent Comps** workbook (`Cohort Summary`, `Precedent Matrix`, `Condition Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) with clean tickers, 10-digit CIKs, listing status badges, native `YYYY-MM-DD` episode windows (`H:I`), factual `Episode State` (`N`), `Trajectory & Milestones` (`O`: collapsed trajectory shape + factual Form 8-K badges), `Operational Mechanics` (`P`), and clickable EDGAR links (`R`)—ready to layer terminal add-in formulas directly on top (pass `--include-financials` to `skills/research/scripts/build_precedent_workbook.py` for optional directional KB XBRL columns `S:AA`).
+- **`workbook` (opt-in):** Pairs an executive cover note with a **FactSet/Bloomberg/CapIQ-ready 4-tab `<slug>_precedent_comps.xlsx` Structural Precedent Comps** workbook (`Cohort Summary`, `Precedent Matrix`, `Condition Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) with clean tickers (blank when delisted/unmapped), 10-digit CIKs, listing status badges, `Domain` badges (`Direct Peer`, `Outside-Industry`, `Small-Scale Analogue`), native `YYYY-MM-DD` episode windows (`H:I`), factual `Episode State` (`N`, reserving `Reversed / Unwound` strictly for genuine contractions/unwinds/terminations rather than normal strategic shifts), `Trajectory & Milestones` (`O`: collapsed trajectory shape including `(shifted)` for non-reversal pivots + factual Form 8-K badges), `Operational Mechanics` (`P`), and clickable EDGAR links (`R`)—ready to layer terminal add-in formulas directly on top (pass `--include-financials` to `skills/research/scripts/build_precedent_workbook.py` for optional directional KB XBRL columns `S:AA`).
 
 ---
 

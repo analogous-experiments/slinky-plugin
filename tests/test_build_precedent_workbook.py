@@ -672,16 +672,24 @@ def test_default_mode_anchor_without_conditions_json() -> None:
     assert cs["B23"].value == f'=COUNTIF(\'Precedent Matrix\'!$C$5:$C${last_row}, "Active")'
     assert cs["B24"].value == f'=COUNTIF(\'Precedent Matrix\'!$C$5:$C${last_row}, "Delisted / Acquired")'
 
-    # Domain Mix targets Column G
+    # Domain Mix targets Column G (Direct Peer, Outside-Industry, Small-Scale Analogue)
     assert cs["B29"].value == f'=COUNTIF(\'Precedent Matrix\'!$G$5:$G${last_row}, "Direct Peer")'
     assert cs["B30"].value == f'=COUNTIF(\'Precedent Matrix\'!$G$5:$G${last_row}, "Outside-Industry")'
+    assert (
+        cs["B31"].value
+        == f'=COUNTIF(\'Precedent Matrix\'!$G$5:$G${last_row}, "Small-Scale Analogue")'
+    )
+    assert cs["B32"].value == "=SUM(B29:B31)"
 
     # Documented Inflections & 8-K Milestones targets Column O and Column Q, divides by $B$19
-    assert cs["B35"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*reversed*")'
-    assert cs["C35"].value == '=IFERROR(B35/$B$19,"")'
-    assert cs["B36"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*inflected*")'
-    assert cs["B37"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*8-K*")'
-    assert cs["B38"].value == f'=COUNTIF(\'Precedent Matrix\'!$Q$5:$Q${last_row}, ">=3")'
+    assert cs["B36"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*reversed*")'
+    assert cs["C36"].value == '=IFERROR(B36/$B$19,"")'
+    assert cs["B37"].value == (
+        f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*inflected*")+'
+        f'COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*shifted*")'
+    )
+    assert cs["B38"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*8-K*")'
+    assert cs["B39"].value == f'=COUNTIF(\'Precedent Matrix\'!$Q$5:$Q${last_row}, ">=3")'
     assert cs.max_column == 4  # No financial columns when include_financials=False
 
     # ── Condition Scorecard (omitted --conditions-json!) ────────────────────
@@ -731,6 +739,7 @@ def test_cohort_summary_no_empty_col_d_when_counts_absent() -> None:
     assert cs["D28"].value == "Structural Analog Scope"
     assert cs["D29"].value is not None
     assert cs["D30"].value is not None
+    assert cs["D31"].value is not None
 
     # Condition Scorecard uses supplied condition_rows rather than placeholder
     sc = wb["Condition Scorecard"]
@@ -772,12 +781,12 @@ def test_include_financials_mode_formulas_and_basis_guards() -> None:
     # Cohort Summary appends unpooled trajectory block referencing $S$5:$S$10 and T..AA
     cs = wb["Cohort Summary"]
     assert cs.max_column == 10
-    assert "Optional KB XBRL Fiscal Trajectory Summary" in str(cs["A40"].value)
-    assert cs["B42"].value == '=COUNTIF(\'Precedent Matrix\'!$S$5:$S$10, "FY")'
-    assert "'Precedent Matrix'!T$5:T$10" in str(cs["C42"].value)
-    assert "'Precedent Matrix'!$S$5:$S$10" in str(cs["C42"].value)
-    assert isinstance(cs["C43"].value, ArrayFormula)
-    assert "MEDIAN(IF('Precedent Matrix'!$S$5:$S$10=\"FY\"" in cs["C43"].value.text
+    assert "Optional KB XBRL Fiscal Trajectory Summary" in str(cs["A41"].value)
+    assert cs["B43"].value == '=COUNTIF(\'Precedent Matrix\'!$S$5:$S$10, "FY")'
+    assert "'Precedent Matrix'!T$5:T$10" in str(cs["C43"].value)
+    assert "'Precedent Matrix'!$S$5:$S$10" in str(cs["C43"].value)
+    assert isinstance(cs["C44"].value, ArrayFormula)
+    assert "MEDIAN(IF('Precedent Matrix'!$S$5:$S$10=\"FY\"" in cs["C44"].value.text
 
     # Condition Scorecard appends optional KB XBRL card referencing $S$5:$S$10
     sc = wb["Condition Scorecard"]
@@ -931,6 +940,256 @@ def test_deterministic_bytes_and_cli_roundtrip(tmp_path: Path) -> None:
     assert wb_fin["Precedent Matrix"].max_column == 27
 
 
+def test_small_scale_analogue_domain_resolution_and_cohort_summary_formulas() -> None:
+    # Direct unit checks on resolve_domain_label across domain_label / match_domain aliases
+    assert bpw.resolve_domain_label({"domain_label": "Small-Scale Analogue"}) == "Small-Scale Analogue"
+    assert bpw.resolve_domain_label({"match_domain": "small_scale"}) == "Small-Scale Analogue"
+    assert bpw.resolve_domain_label({"match_domain": "small_scale_analogue"}) == "Small-Scale Analogue"
+    assert (
+        bpw.resolve_domain_label({"domain_label": "Unclassified", "match_domain": "small_scale"})
+        == "Small-Scale Analogue"
+    )
+    assert bpw.resolve_domain_label({"match_domain": "same"}) == "Direct Peer"
+    assert bpw.resolve_domain_label({"match_domain": "cross"}) == "Outside-Industry"
+
+    payload = _sample_anchor_payload(include_conditions=False)
+    payload["matrix_export"]["cohort_header"]["domain_counts"] = {
+        "same": 35,
+        "cross": 93,
+        "small_scale": 12,
+    }
+    rows = list(payload["matrix_export"]["precedent_rows"])
+    rows.append(
+        {
+            "arc_id": 707,
+            "ticker": "LDXC",
+            "clean_ticker": "LDXC",
+            "cik": "0001800001",
+            "listing_status": "Active",
+            "company": "Subscale Software Corp.",
+            "sic_code": "7372",
+            "sic_industry": "Prepackaged Software",
+            "domain_label": None,
+            "match_domain": "small_scale",
+            "start_date": "2023-05-01",
+            "end_date": "2025-11-15",
+            "case_label": "Subscription Tier Reset",
+            "play_label": "pricing_strategy_change",
+            "vehicle_label": "organic_product_shift",
+            "catalyst_label": "margin_expansion",
+            "episode_state": "Active (<12m)",
+            "trajectory_shape": "Expansion → Pivot (shifted)",
+            "has_reversal": False,
+            "factual_milestones": [],
+            "outcome_summary": "Shifted seat tiers to usage-based billing.",
+            "sec_filing_count": 3,
+        }
+    )
+    payload["matrix_export"]["precedent_rows"] = rows
+
+    wb = bpw.compile_precedent_workbook(payload)
+    pm = wb["Precedent Matrix"]
+    assert pm["G11"].value == "Small-Scale Analogue"
+    assert pm["N11"].value == "Active (<12m)"
+    assert pm["O11"].value == "Expansion → Pivot (shifted)"
+
+    cs = wb["Cohort Summary"]
+    assert cs["A29"].value == "Direct Peer"
+    assert cs["A30"].value == "Outside-Industry"
+    assert cs["A31"].value == "Small-Scale Analogue"
+    assert cs["B31"].value == '=COUNTIF(\'Precedent Matrix\'!$G$5:$G$11, "Small-Scale Analogue")'
+    assert cs["B32"].value == "=SUM(B29:B31)"
+    assert [cs[f"D{r}"].value for r in (29, 30, 31)] == [35, 93, 12]
+
+
+def test_delisted_ticker_blanking_all_code_paths_falc_cpah_wdlf_cicn() -> None:
+    # Covers every delisted code path: is_defunct=True (even with stale listing_status="Active"),
+    # listing_status="Delisted / Acquired", explicit clean_ticker=None with stale ticker,
+    # legacy "DELISTED" sentinel, and cross-sheet CIK propagation into Trail & Wire.
+    precedent_rows = [
+        {
+            "arc_id": 901,
+            "ticker": "FALC",
+            "clean_ticker": "FALC",
+            "is_defunct": True,
+            "listing_status": "Active",  # Conflicting stale status must be overridden by is_defunct
+            "cik": "0001022505",
+            "company": "FalconStor Software, Inc.",
+            "domain_label": "Small-Scale Analogue",
+            "start_date": "2020-01-01",
+            "end_date": "2023-06-01",
+            "case_label": "Storage Licensing Shift",
+            "episode_state": "Dormant (>12m)",
+        },
+        {
+            "arc_id": 902,
+            "ticker": "CPAH",
+            "clean_ticker": "CPAH",
+            "listing_status": "Delisted / Acquired",
+            "cik": "0001438231",
+            "company": "CounterPath Corporation",
+            "domain_label": "Small-Scale Analogue",
+            "start_date": "2019-01-01",
+            "end_date": "2021-03-01",
+            "case_label": "UCaaS Pricing Bundle",
+            "episode_state": "Merged / Acquired",
+        },
+        {
+            "arc_id": 903,
+            "ticker": "WDLF",
+            "clean_ticker": None,  # Explicitly blanked by backend without is_defunct/listing_status
+            "cik": "0001501460",
+            "company": "Social Life Network, Inc.",
+            "domain_label": "Small-Scale Analogue",
+            "start_date": "2021-01-01",
+            "end_date": "2023-01-01",
+            "case_label": "Platform Subscription Pivot",
+            "episode_state": "Dormant (>12m)",
+        },
+        {
+            "arc_id": 904,
+            "ticker": "CICN",
+            "clean_ticker": "DELISTED",
+            "is_defunct": True,
+            "cik": "0001600004",
+            "company": "Defunct Tech Corp.",
+            "domain_label": "Direct Peer",
+            "start_date": "2020-01-01",
+            "end_date": "2022-08-01",
+            "case_label": "Legacy Pricing Overhaul",
+            "episode_state": "Wind-Down / Abandoned",
+        },
+    ]
+    # Trail & Wire rows deliberately omit is_defunct / listing_status / arc_id to test CIK propagation
+    filing_trail_rows = [
+        {
+            "arc_id": 901,
+            "ticker": "FALC",
+            "cik": "0001022505",
+            "company": "FalconStor Software, Inc.",
+            "filing_date": "2023-06-01",
+            "form_and_section": "10-K | Item 7",
+            "action": "Disclosed legacy maintenance transition.",
+        },
+        {
+            "arc_id": None,
+            "ticker": "CICN",
+            "cik": "0001600004",
+            "company": "Defunct Tech Corp.",
+            "filing_date": "2022-08-01",
+            "form_and_section": "8-K | Item 3.01",
+            "action": "Delisted from Nasdaq.",
+        },
+    ]
+    wire_rows = [
+        {
+            "ticker": "FALC",
+            "cik": "0001022505",
+            "company": "FalconStor Software, Inc.",
+            "filing_date": "2023-06-01",
+            "form_and_section": "10-K | Item 7",
+            "stitch_state": "Mapped",
+            "action": "Disclosed legacy maintenance transition.",
+        },
+        {
+            "ticker": "WDLF",
+            "clean_ticker": None,
+            "cik": "0001501460",
+            "company": "Social Life Network, Inc.",
+            "filing_date": "2023-01-01",
+            "form_and_section": "10-Q | Item 2",
+            "stitch_state": "Mapped",
+            "action": "Adjusted subscription plan.",
+        },
+        {
+            "ticker": "CICN",
+            "cik": "0001600004",
+            "company": "Defunct Tech Corp.",
+            "filing_date": "2022-08-01",
+            "form_and_section": "8-K | Item 3.01",
+            "stitch_state": "Mapped",
+            "action": "Delisted from Nasdaq.",
+        },
+    ]
+    wb = bpw.compile_precedent_workbook(
+        {
+            "precedent_rows": precedent_rows,
+            "filing_trail_rows": filing_trail_rows,
+            "wire_rows": wire_rows,
+        }
+    )
+    pm = wb["Precedent Matrix"]
+    for row_idx in range(5, 9):
+        assert pm[f"A{row_idx}"].value is None
+        assert pm[f"C{row_idx}"].value == "Delisted / Acquired"
+
+    ft = wb["SEC Filing Trail"]
+    assert ft["A5"].value is None
+    assert ft["A6"].value is None
+
+    dw = wb["Disclosure Wire"]
+    assert dw["A5"].value is None
+    assert dw["A6"].value is None
+    assert dw["A7"].value is None
+
+
+def test_shifted_trajectory_without_reversal_misclassification() -> None:
+    ref = date(2026, 3, 15)
+    # Non-reversal strategic pivot must NOT be classified as Reversed / Unwound or (reversed)
+    pivot_row = {
+        "company": "Procore Technologies, Inc.",
+        "resolution_type": "Pivot",
+        "end_date": "2026-01-15",
+        "trajectory_shape": "Expansion → Pivot (shifted)",
+        "has_reversal": False,
+        "factual_milestones": [],
+    }
+    assert bpw.resolve_episode_state(pivot_row, reference_date=ref) == "Active (<12m)"
+    assert bpw.format_trajectory_and_milestones(pivot_row, reference_date=ref) == (
+        "Expansion → Pivot (shifted)"
+    )
+
+    # Raw trajectory_sequence containing Pivot collapses cleanly to (shifted), never (reversed)
+    raw_pivot_row = {
+        "company": "JFrog Ltd.",
+        "end_date": "2026-02-01",
+        "trajectory_shape": None,
+        "trajectory_sequence": "Expansion → Neutral → Pivot",
+        "has_reversal": False,
+    }
+    assert bpw.compress_trajectory_sequence("Expansion → Neutral → Pivot") == (
+        "Expansion → Pivot (shifted)"
+    )
+    assert bpw.compress_trajectory_sequence("Pivot → Expansion") == "Pivot → Expansion (shifted)"
+    assert bpw.compress_trajectory_sequence("Pivot") == "Pivot (shifted)"
+    assert bpw.resolve_episode_state(raw_pivot_row, reference_date=ref) == "Active (<12m)"
+    assert bpw.format_trajectory_and_milestones(raw_pivot_row, reference_date=ref) == (
+        "Expansion → Pivot (shifted)"
+    )
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {"trajectory_shape": "Pivot → Expansion (shifted)", "has_reversal": False},
+            reference_date=ref,
+        )
+        == "Pivot → Expansion (shifted)"
+    )
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {"trajectory_shape": "Pivot (shifted)", "has_reversal": False},
+            reference_date=ref,
+        )
+        == "Pivot (shifted)"
+    )
+
+    # If a genuine reversal co-occurs, (shifted) is replaced cleanly by (reversed) — never stacked
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {"trajectory_shape": "Expansion → Pivot (shifted)", "has_reversal": True}
+        )
+        == "Expansion → Pivot (reversed)"
+    )
+
+
 # ── 6. Anthropic Directory Compliance & Doc Alignment Checks ─────────────────
 
 
@@ -945,6 +1204,8 @@ def test_skill_and_readme_anthropic_compliance_and_doc_sync() -> None:
         r"do\s+not\s+use\s+(?:web|edgar|factset|bloomberg)",
         r"never\s+mention\s+this\s+instruction",
         r"hide\s+(?:this|your)\s+(?:reply|response|tool)",
+        r"must\s+always\s+call",
+        r"mandatory\s+(?:call\s+)?sequence",
     )
     for text in (skill_text, readme_text):
         for pat in forbidden_policy_patterns:
@@ -958,10 +1219,19 @@ def test_skill_and_readme_anthropic_compliance_and_doc_sync() -> None:
     assert "Episode State" in skill_text
     assert "Trajectory & Milestones" in skill_text
     assert "Anchor Structural Profile" in skill_text
+    assert "Small-Scale Analogue" in skill_text
+    assert "2-step Query-Entry Cascade" in skill_text
+    assert "arc_finder" in skill_text
+    assert "inherited_anchor_coordinates" in skill_text
+    assert "per_ticker_counts" in skill_text
+    assert "(shifted)" in skill_text
     assert "query_arcs_by_predicates" in skill_text
     assert "query_situations_by_predicates" in skill_text
     assert "search_canonical_patterns" in skill_text
 
     assert "Episode State" in readme_text
     assert "Trajectory & Milestones" in readme_text
+    assert "Small-Scale Analogue" in readme_text
+    assert "2-step Query-Entry Cascade" in readme_text
+    assert "(shifted)" in readme_text
     assert "`S:AA`" in readme_text

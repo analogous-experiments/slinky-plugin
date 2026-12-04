@@ -204,9 +204,14 @@ EPISODE_STATE_BADGES: dict[str, BadgePalette] = {
     EPISODE_STATE_8K: BADGE_OUTSIDE_DOMAIN,
 }
 
+DOMAIN_DIRECT_PEER = "Direct Peer"
+DOMAIN_OUTSIDE_INDUSTRY = "Outside-Industry"
+DOMAIN_SMALL_SCALE = "Small-Scale Analogue"
+
 DOMAIN_BADGES: dict[str, BadgePalette] = {
-    "Outside-Industry": BADGE_OUTSIDE_DOMAIN,
-    "Direct Peer": BADGE_NEUTRAL,
+    DOMAIN_OUTSIDE_INDUSTRY: BADGE_OUTSIDE_DOMAIN,
+    DOMAIN_DIRECT_PEER: BADGE_NEUTRAL,
+    DOMAIN_SMALL_SCALE: BADGE_PIVOT,
 }
 
 LISTING_STATUS_BADGES: dict[str, BadgePalette] = {
@@ -292,16 +297,35 @@ LISTING_STATUS_CANONICAL_ROWS: tuple[tuple[str, str], ...] = (
 
 DOMAIN_CANONICAL_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
-        "Direct Peer",
-        ("same", "direct peer", "direct_peer"),
+        DOMAIN_DIRECT_PEER,
+        ("same", "direct peer", "direct_peer", "same_industry", "same-industry"),
         "Same-industry or direct vertical peer benchmark against the subject issuer",
     ),
     (
-        "Outside-Industry",
-        ("cross", "outside-industry", "outside_industry"),
+        DOMAIN_OUTSIDE_INDUSTRY,
+        ("cross", "outside-industry", "outside_industry", "cross_industry", "cross-industry"),
         "Cross-industry structural analog sharing operating or capital-structure mechanics",
     ),
+    (
+        DOMAIN_SMALL_SCALE,
+        (
+            "small_scale",
+            "small-scale",
+            "small_scale_analogue",
+            "small-scale analogue",
+            "small scale analogue",
+            "small_scale_analog",
+            "small-scale analog",
+        ),
+        "Sub-scale issuer (<$25M revenue vs. >=$250M anchor) sharing structural mechanics",
+    ),
 )
+
+_DOMAIN_ALIAS_MAP: dict[str, str] = {
+    alias: canonical
+    for canonical, aliases, _desc in DOMAIN_CANONICAL_ROWS
+    for alias in (canonical.lower(), *aliases)
+}
 
 # Precedent Matrix column layout:
 #   A..R (18 structural terminal-ready columns; always fixed across modes)
@@ -472,23 +496,55 @@ def format_sic_industry(row: Mapping[str, Any]) -> str | None:
     return "Unclassified Industry" if bool(row) else None
 
 
+def resolve_domain_label(row: Mapping[str, Any]) -> str | None:
+    """Resolve canonical Domain badge from ``domain_label`` / ``match_domain``."""
+    fallback: str | None = None
+    for key in ("domain_label", "match_domain", "domain"):
+        raw = clean_optional_str(row.get(key))
+        if raw is None:
+            continue
+        low = raw.lower()
+        canonical = _DOMAIN_ALIAS_MAP.get(low)
+        if canonical is not None:
+            return canonical
+        if fallback is None:
+            fallback = "Unclassified" if low in {"unknown", "unclassified"} else humanize_label(raw)
+    return fallback
+
+
 def _is_row_delisted(row: Mapping[str, Any]) -> bool:
     """Return ``True`` when row metadata marks the issuer as delisted, acquired, or defunct."""
-    if row.get("is_defunct") is True:
+    raw_defunct = row.get("is_defunct")
+    if raw_defunct is True or (
+        isinstance(raw_defunct, str) and raw_defunct.strip().lower() in {"true", "t", "1", "yes"}
+    ):
         return True
     explicit = clean_optional_str(row.get("listing_status"))
     if explicit is not None:
         low = explicit.lower()
         if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged")):
             return True
-    raw_ticker = clean_optional_str(row.get("ticker"))
-    return raw_ticker is not None and raw_ticker.upper() == DELISTED_TICKER_LABEL
+    for key in ("clean_ticker", "ticker"):
+        raw_ticker = clean_optional_str(row.get(key))
+        if raw_ticker is not None and raw_ticker.upper() == DELISTED_TICKER_LABEL:
+            return True
+    return False
+
+
+def _has_explicit_blank_clean_ticker(row: Mapping[str, Any]) -> bool:
+    """Return ``True`` when ``clean_ticker`` is explicitly present and blank/sentinel."""
+    if "clean_ticker" not in row:
+        return False
+    candidate = clean_optional_str(row.get("clean_ticker"))
+    return candidate is None or candidate.upper() in _NON_TICKER_SENTINELS
 
 
 def format_clean_ticker(
     row: Mapping[str, Any],
     *,
     delisted_arc_ids: frozenset[Any] | set[Any] | None = None,
+    delisted_ciks: frozenset[str] | set[str] | None = None,
+    arc_cik_map: Mapping[Any, str] | None = None,
 ) -> str | None:
     """Return a clean terminal-joinable ticker or ``None`` (NEVER literal ``"DELISTED"``)."""
     if _is_row_delisted(row):
@@ -497,14 +553,19 @@ def format_clean_ticker(
         arc_id = row.get("arc_id")
         if arc_id is not None and arc_id in delisted_arc_ids:
             return None
-    for key in ("clean_ticker", "ticker"):
-        candidate = clean_optional_str(row.get(key))
-        if candidate is None:
-            continue
-        if candidate.upper() in _NON_TICKER_SENTINELS:
-            continue
+    if delisted_ciks:
+        cik = resolve_row_cik(row, fallback_by_arc_id=arc_cik_map)
+        if cik is not None and cik in delisted_ciks:
+            return None
+    if "clean_ticker" in row:
+        candidate = clean_optional_str(row.get("clean_ticker"))
+        if candidate is None or candidate.upper() in _NON_TICKER_SENTINELS:
+            return None
         return candidate.upper()
-    return None
+    candidate = clean_optional_str(row.get("ticker"))
+    if candidate is None or candidate.upper() in _NON_TICKER_SENTINELS:
+        return None
+    return candidate.upper()
 
 
 # Backward-compatible alias keeping the public name while guaranteeing clean tickers.
@@ -513,6 +574,9 @@ format_ticker_display = format_clean_ticker
 
 def resolve_listing_status(row: Mapping[str, Any]) -> str | None:
     """Return ``"Active"`` or ``"Delisted / Acquired"`` cleanly outside the Ticker cell."""
+    if _is_row_delisted(row):
+        return LISTING_DELISTED_LABEL
+
     explicit = clean_optional_str(row.get("listing_status"))
     if explicit is not None:
         low = explicit.lower()
@@ -521,9 +585,6 @@ def resolve_listing_status(row: Mapping[str, Any]) -> str | None:
         if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged")):
             return LISTING_DELISTED_LABEL
         return humanize_label(explicit)
-
-    if _is_row_delisted(row):
-        return LISTING_DELISTED_LABEL
 
     if format_clean_ticker(row) is not None:
         return LISTING_ACTIVE_LABEL
@@ -578,6 +639,9 @@ _TRAJECTORY_TOKEN_NORMALIZER: dict[str, str] = {
     "adverse": "Contraction",
     "defensive": "Defensive",
     "retrenchment": "Defensive",
+    "consolidation": "Consolidation",
+    "pivot": "Pivot",
+    "pivoted": "Pivot",
     "neutral": "Neutral",
     "mixed": "Mixed",
     "steady": "Steady",
@@ -648,6 +712,8 @@ def compress_trajectory_sequence(raw_sequence: Any) -> str | None:
             collapsed.append(tok)
 
     if len(collapsed) == 1:
+        if collapsed[0] == "Pivot":
+            return "Pivot (shifted)"
         return f"{collapsed[0]} (steady)"
 
     first, last = collapsed[0], collapsed[-1]
@@ -662,8 +728,8 @@ def compress_trajectory_sequence(raw_sequence: Any) -> str | None:
     has_reversal = first == "Expansion" and last in {"Contraction", "Defensive"}
     if has_reversal:
         return f"{shape_core} (reversed)"
-    if first != last:
-        return f"{shape_core} (inflected)"
+    if "Pivot" in chain:
+        return f"{shape_core} (shifted)"
     return f"{shape_core} (inflected)"
 
 
@@ -713,7 +779,7 @@ def resolve_episode_state(
         has_reversal
         or "reversed" in traj_text
         or "unwound" in traj_text
-        or any(tok in legacy_res for tok in ("fail", "pivot", "revers", "unwound"))
+        or any(tok in legacy_res for tok in ("fail", "revers", "unwound"))
     ):
         return EPISODE_STATE_REVERSED
 
@@ -740,7 +806,7 @@ def resolve_episode_state(
 
 
 _TRAILING_TRAJECTORY_QUALIFIER_RE = re.compile(
-    r"\s*\((?:pivoted|steady|inflected|oscillating)\)\s*$",
+    r"\s*\((?:pivoted|shifted|steady|inflected|oscillating)\)\s*$",
     re.IGNORECASE,
 )
 
@@ -917,6 +983,7 @@ class WorkbookPayload:
     arc_cik_map: Mapping[Any, str]
     arc_filing_counts: Mapping[Any, int]
     delisted_arc_ids: frozenset[Any] = frozenset()
+    delisted_ciks: frozenset[str] = frozenset()
     reference_date: date = DETERMINISTIC_CREATED_AT.date()
 
     @property
@@ -948,11 +1015,13 @@ def _build_arc_lookups(
     raw_payload: Mapping[str, Any],
     precedent_rows: Sequence[Mapping[str, Any]],
     filing_trail_rows: Sequence[Mapping[str, Any]],
-) -> tuple[dict[Any, str], dict[Any, int], frozenset[Any]]:
-    """Build deterministic ``arc_id -> cik``, filing-count, and delisted-arc lookups."""
+    wire_rows: Sequence[Mapping[str, Any]] = (),
+) -> tuple[dict[Any, str], dict[Any, int], frozenset[Any], frozenset[str]]:
+    """Build deterministic ``arc_id -> cik``, filing-count, and delisted lookups."""
     arc_cik_map: dict[Any, str] = {}
     arc_filing_counts: dict[Any, int] = {}
     delisted_arc_ids: set[Any] = set()
+    delisted_ciks: set[str] = set()
 
     trail_counter: Counter[Any] = Counter(
         row.get("arc_id") for row in filing_trail_rows if row.get("arc_id") is not None
@@ -961,47 +1030,57 @@ def _build_arc_lookups(
         if cnt > 0:
             arc_filing_counts[arc_id] = cnt
 
+    def _record_delisted(row: Mapping[str, Any], cik: str | None) -> None:
+        if not (_is_row_delisted(row) or _has_explicit_blank_clean_ticker(row)):
+            return
+        arc_id = row.get("arc_id")
+        if arc_id is not None:
+            delisted_arc_ids.add(arc_id)
+        if cik is not None:
+            delisted_ciks.add(cik)
+
     for arc in _coerce_dict_list(raw_payload.get("arcs")):
         arc_id = arc.get("arc_id")
-        if arc_id is None:
-            continue
         cik = resolve_row_cik(arc)
-        if cik is not None:
+        if arc_id is not None and cik is not None:
             arc_cik_map[arc_id] = cik
-        if _is_row_delisted(arc):
-            delisted_arc_ids.add(arc_id)
-        sit_count = optional_int(arc.get("sec_filing_count") or arc.get("situation_count"))
-        if sit_count is not None and sit_count > 0:
-            arc_filing_counts[arc_id] = sit_count
+        _record_delisted(arc, cik)
+        if arc_id is not None:
+            sit_count = optional_int(arc.get("sec_filing_count") or arc.get("situation_count"))
+            if sit_count is not None and sit_count > 0:
+                arc_filing_counts[arc_id] = sit_count
 
     for row in precedent_rows:
         arc_id = row.get("arc_id")
-        if arc_id is None:
-            continue
         cik = resolve_row_cik(row)
-        if cik is not None:
+        if arc_id is not None and cik is not None:
             arc_cik_map[arc_id] = cik
-        if _is_row_delisted(row):
-            delisted_arc_ids.add(arc_id)
-        for count_key in ("sec_filing_count", "situation_count", "milestone_count"):
-            cnt = optional_int(row.get(count_key))
-            if cnt is not None and cnt > 0:
-                arc_filing_counts[arc_id] = cnt
-                break
+        _record_delisted(row, cik)
+        if arc_id is not None:
+            for count_key in ("sec_filing_count", "situation_count", "milestone_count"):
+                cnt = optional_int(row.get(count_key))
+                if cnt is not None and cnt > 0:
+                    arc_filing_counts[arc_id] = cnt
+                    break
 
     for trail_row in filing_trail_rows:
         arc_id = trail_row.get("arc_id")
-        if arc_id is None:
-            continue
-        if _is_row_delisted(trail_row):
-            delisted_arc_ids.add(arc_id)
-        if arc_id in arc_cik_map:
-            continue
-        cik = resolve_row_cik(trail_row)
-        if cik is not None:
+        cik = resolve_row_cik(trail_row, fallback_by_arc_id=arc_cik_map)
+        if arc_id is not None and arc_id not in arc_cik_map and cik is not None:
             arc_cik_map[arc_id] = cik
+        _record_delisted(trail_row, cik)
 
-    return arc_cik_map, arc_filing_counts, frozenset(delisted_arc_ids)
+    for wire_row in wire_rows:
+        cik = resolve_row_cik(wire_row, fallback_by_arc_id=arc_cik_map)
+        _record_delisted(wire_row, cik)
+
+    # Propagate delisted_arc_ids -> delisted_ciks for any arc whose CIK was learned in a later pass
+    for arc_id in delisted_arc_ids:
+        mapped_cik = arc_cik_map.get(arc_id)
+        if mapped_cik is not None:
+            delisted_ciks.add(mapped_cik)
+
+    return arc_cik_map, arc_filing_counts, frozenset(delisted_arc_ids), frozenset(delisted_ciks)
 
 
 def _extract_domain_counts(
@@ -1102,8 +1181,8 @@ def normalize_workbook_payload(
     resolved_conditions = _extract_condition_rows(raw_payload, matrix_block, condition_rows)
     domain_counts = _extract_domain_counts(raw_payload, cohort_header)
     episode_state_counts = _extract_episode_state_counts(raw_payload, cohort_header)
-    arc_cik_map, arc_filing_counts, delisted_arc_ids = _build_arc_lookups(
-        raw_payload, precedent_rows, filing_trail_rows
+    arc_cik_map, arc_filing_counts, delisted_arc_ids, delisted_ciks = _build_arc_lookups(
+        raw_payload, precedent_rows, filing_trail_rows, wire_rows
     )
     reference_date = _resolve_reference_date(
         cohort_header, precedent_rows, filing_trail_rows, wire_rows
@@ -1121,6 +1200,7 @@ def normalize_workbook_payload(
         arc_cik_map=arc_cik_map,
         arc_filing_counts=arc_filing_counts,
         delisted_arc_ids=delisted_arc_ids,
+        delisted_ciks=delisted_ciks,
         reference_date=reference_date,
     )
 
@@ -1311,6 +1391,8 @@ class TickerColumn(ColumnStrategy):
         header: str = "Ticker",
         *,
         delisted_arc_ids: frozenset[Any] | None = None,
+        delisted_ciks: frozenset[str] | None = None,
+        arc_cik_map: Mapping[Any, str] | None = None,
         min_width: int = 10,
         max_width: int = 12,
     ) -> None:
@@ -1322,9 +1404,16 @@ class TickerColumn(ColumnStrategy):
             wrap_text=False,
         )
         self._delisted_arc_ids = delisted_arc_ids
+        self._delisted_ciks = delisted_ciks
+        self._arc_cik_map = arc_cik_map
 
     def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
-        val = format_clean_ticker(row, delisted_arc_ids=self._delisted_arc_ids)
+        val = format_clean_ticker(
+            row,
+            delisted_arc_ids=self._delisted_arc_ids,
+            delisted_ciks=self._delisted_ciks,
+            arc_cik_map=self._arc_cik_map,
+        )
         return RenderedCell(
             value=val,
             role=CellRole.BODY_TEXT,
@@ -2510,13 +2599,37 @@ class CohortSummarySheet(WorkbookSheet):
         header_row = start_row + 1
         first_data_row = start_row + 2
         total_row = first_data_row + len(DOMAIN_CANONICAL_ROWS)
-        has_domain_pool = bool(payload.domain_counts)
+        total_matching = optional_int(payload.cohort_header.get("total_matching_arcs"))
+        loaded_count = len(payload.precedent_rows)
+        deduped_domain_counts: dict[str, int] = (
+            {
+                domain_label: lookup_case_insensitive_count(
+                    payload.domain_counts,
+                    (domain_label, *aliases),
+                    has_cohort_pool=True,
+                )
+                or 0
+                for domain_label, aliases, _desc in DOMAIN_CANONICAL_ROWS
+            }
+            if payload.domain_counts
+            else {}
+        )
+        domain_counts_total = sum(deduped_domain_counts.values())
+        has_domain_pool = (
+            bool(payload.domain_counts)
+            and domain_counts_total > 0
+            and (
+                total_matching is None
+                or total_matching <= loaded_count
+                or domain_counts_total > loaded_count
+            )
+        )
 
         write_subsection_banner(
             ws,
             theme,
             row=start_row,
-            text="Domain Mix (Direct Peer vs. Outside-Industry Structural Analogs)",
+            text="Domain Mix (Direct Peer, Outside-Industry & Small-Scale Analogues)",
             span_cols=4,
         )
         col_d_header = ("Full Cohort Cases", "right") if has_domain_pool else ("Structural Analog Scope", "left")
@@ -2582,11 +2695,7 @@ class CohortSummarySheet(WorkbookSheet):
                 is_zebra=zebra,
             )
             if has_domain_pool:
-                cohort_count = lookup_case_insensitive_count(
-                    payload.domain_counts,
-                    aliases,
-                    has_cohort_pool=True,
-                )
+                cohort_count = deduped_domain_counts[domain_label]
                 apply_rendered_cell(
                     ws,
                     theme,
@@ -2730,8 +2839,9 @@ class CohortSummarySheet(WorkbookSheet):
             ),
             (
                 "Directional Inflections",
-                f'=COUNTIF(\'Precedent Matrix\'!${traj_col}$5:${traj_col}${last}, "*inflected*")',
-                "Episodes shifting posture (e.g., Defensive → Expansion) without full unwind",
+                f'=COUNTIF(\'Precedent Matrix\'!${traj_col}$5:${traj_col}${last}, "*inflected*")+'
+                f'COUNTIF(\'Precedent Matrix\'!${traj_col}$5:${traj_col}${last}, "*shifted*")',
+                "Episodes shifting posture or pivoting strategically (inflected/shifted) without full unwind",
             ),
             (
                 "Factual 8-K Material Events",
@@ -2924,7 +3034,11 @@ class PrecedentMatrixSheet(WorkbookSheet):
             return arc_filing_counts.get(arc_id) if arc_id is not None else None
 
         by_key: dict[str, ColumnStrategy] = {
-            "ticker": TickerColumn(delisted_arc_ids=payload.delisted_arc_ids),
+            "ticker": TickerColumn(
+                delisted_arc_ids=payload.delisted_arc_ids,
+                delisted_ciks=payload.delisted_ciks,
+                arc_cik_map=arc_cik_map,
+            ),
             "cik": TextColumn(
                 "CIK",
                 lambda r: resolve_row_cik(r, fallback_by_arc_id=arc_cik_map),
@@ -2964,10 +3078,10 @@ class PrecedentMatrixSheet(WorkbookSheet):
             ),
             "domain": BadgeColumn(
                 "Domain",
-                lambda r: humanize_label(r.get("domain_label")),
+                resolve_domain_label,
                 DOMAIN_BADGES,
-                min_width=16,
-                max_width=20,
+                min_width=18,
+                max_width=24,
             ),
             "start_date": DateColumn(
                 "Episode Start Date",
@@ -3149,7 +3263,11 @@ class FilingTrailSheet(WorkbookSheet):
     def _columns(self, payload: WorkbookPayload) -> tuple[ColumnStrategy, ...]:
         arc_cik_map = payload.arc_cik_map
         return (
-            TickerColumn(delisted_arc_ids=payload.delisted_arc_ids),
+            TickerColumn(
+                delisted_arc_ids=payload.delisted_arc_ids,
+                delisted_ciks=payload.delisted_ciks,
+                arc_cik_map=arc_cik_map,
+            ),
             TextColumn(
                 "CIK",
                 lambda r: resolve_row_cik(r, fallback_by_arc_id=arc_cik_map),
@@ -3271,12 +3389,17 @@ class DisclosureWireSheet(ContextSheetStrategy):
     def matches(self, payload: WorkbookPayload) -> bool:
         return bool(payload.wire_rows)
 
-    def _columns(self) -> tuple[ColumnStrategy, ...]:
+    def _columns(self, payload: WorkbookPayload) -> tuple[ColumnStrategy, ...]:
+        arc_cik_map = payload.arc_cik_map
         return (
-            TickerColumn(),
+            TickerColumn(
+                delisted_arc_ids=payload.delisted_arc_ids,
+                delisted_ciks=payload.delisted_ciks,
+                arc_cik_map=arc_cik_map,
+            ),
             TextColumn(
                 "CIK",
-                lambda r: resolve_row_cik(r),
+                lambda r: resolve_row_cik(r, fallback_by_arc_id=arc_cik_map),
                 min_width=13,
                 max_width=14,
                 horizontal="center",
@@ -3374,7 +3497,7 @@ class DisclosureWireSheet(ContextSheetStrategy):
         ws = wb.create_sheet(title=self.sheet_title)
         configure_institutional_sheet(ws, freeze_cell="D5")
 
-        columns = self._columns()
+        columns = self._columns(payload)
         subtitle = (
             "Material recent SEC disclosures classified by 10-digit CIK, cohort stitch state, "
             "matched precedent depth, and direct EDGAR accession links"
@@ -3565,7 +3688,11 @@ class ConditionScorecardSheet(ContextSheetStrategy):
         company_col = MATRIX_COLS["company"]
         domain_col = MATRIX_COLS["domain"]
 
-        ticker = format_clean_ticker(anchor)
+        ticker = format_clean_ticker(
+            anchor,
+            delisted_ciks=payload.delisted_ciks,
+            arc_cik_map=payload.arc_cik_map,
+        )
         cik = resolve_row_cik(anchor)
         company = clean_optional_str(anchor.get("company"))
         listing_status = resolve_listing_status(anchor)
@@ -3772,7 +3899,11 @@ class ConditionScorecardSheet(ContextSheetStrategy):
         configure_institutional_sheet(ws, freeze_cell=None)
 
         anchor: Mapping[str, Any] = payload.anchor_context or {}
-        ticker = format_clean_ticker(anchor)
+        ticker = format_clean_ticker(
+            anchor,
+            delisted_ciks=payload.delisted_ciks,
+            arc_cik_map=payload.arc_cik_map,
+        )
         cik = resolve_row_cik(anchor)
         company = clean_optional_str(anchor.get("company"))
         sic_code = clean_optional_str(anchor.get("sic_code"))
@@ -4393,6 +4524,9 @@ __all__ = [
     "DETERMINISTIC_CREATED_AT",
     "DOMAIN_BADGES",
     "DOMAIN_CANONICAL_ROWS",
+    "DOMAIN_DIRECT_PEER",
+    "DOMAIN_OUTSIDE_INDUSTRY",
+    "DOMAIN_SMALL_SCALE",
     "EPISODE_STATE_8K",
     "EPISODE_STATE_ACTIVE",
     "EPISODE_STATE_BADGES",
@@ -4464,6 +4598,7 @@ __all__ = [
     "optional_int",
     "optional_number",
     "parse_excel_date",
+    "resolve_domain_label",
     "resolve_episode_state",
     "resolve_listing_status",
     "resolve_row_cik",
