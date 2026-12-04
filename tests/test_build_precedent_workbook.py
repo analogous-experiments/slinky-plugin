@@ -1,0 +1,830 @@
+"""Comprehensive unit, formula, CLI, and compliance tests for build_precedent_workbook.py."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import subprocess
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import openpyxl
+import pytest
+from openpyxl.worksheet.formula import ArrayFormula
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = PLUGIN_ROOT / "skills" / "research" / "scripts" / "build_precedent_workbook.py"
+SKILL_MD_PATH = PLUGIN_ROOT / "skills" / "research" / "SKILL.md"
+README_MD_PATH = PLUGIN_ROOT / "README.md"
+
+sys.path.insert(0, str(SCRIPT_PATH.parent))
+import build_precedent_workbook as bpw  # noqa: E402
+
+
+_FORBIDDEN_SYNTHETIC_OUTCOME_HEADERS = (
+    "Loaded Matrix Outcome",
+    "Cohort Outcome Group",
+    "Expanded / Succeeded",
+    "Failed / Abandoned",
+    "Merged / Ongoing",
+    "Operational Mechanics & Outcome",
+)
+
+_FORBIDDEN_HEADER_EXACT = {
+    "outcome",
+    "success",
+    "succeeded",
+    "expanded",
+    "pivot",
+    "pivoted",
+    "failure",
+    "failed",
+    "abandoned",
+}
+
+
+def _sample_precedent_rows() -> list[dict[str, Any]]:
+    return [
+        {
+            "arc_id": 101,
+            "ticker": "TYL",
+            "clean_ticker": "TYL",
+            "cik": "860731",
+            "listing_status": "Active",
+            "company": "Tyler Technologies, Inc.",
+            "sic_code": "7372",
+            "sic_industry": "Prepackaged Software",
+            "domain_label": "Direct Peer",
+            "start_date": "2023-02-15",
+            "end_date": "2026-03-01",
+            "case_label": "Cloud Subscription Pricing Transition",
+            "play_label": "pricing_strategy_change",
+            "vehicle_label": "organic_product_shift",
+            "catalyst_label": "cloud_migration",
+            "episode_state": "Active (<12m)",
+            "trajectory_shape": "Expansion (steady)",
+            "has_reversal": False,
+            "factual_milestones": [],
+            "trajectory_and_milestones": "Expansion (steady)",
+            "outcome_summary": "Migrated legacy maintenance contracts to multi-year SaaS pricing.",
+            "sec_filing_count": 6,
+            "period_basis": "FY",
+            "pre_revenue_m": 1850.2,
+            "post_revenue_m": 2137.8,
+            "pre_op_margin_ratio": 0.112,
+            "post_op_margin_ratio": 0.148,
+            "pre_fcf_margin_ratio": 0.195,
+            "post_fcf_margin_ratio": 0.241,
+            "primary_filing_form": "10-K",
+            "primary_filing_date": "2026-02-19",
+            "primary_accession": "0000860731-26-000014",
+            "primary_sec_url": "https://www.sec.gov/Archives/edgar/data/860731/000086073126000014/tyl-20251231.htm",
+        },
+        {
+            "arc_id": 202,
+            "ticker": "DELISTED",
+            "clean_ticker": None,
+            "is_defunct": True,
+            "cik": "0000877890",
+            "listing_status": "Delisted / Acquired",
+            "company": "Citrix Systems, Inc.",
+            "sic_code": "7372",
+            "sic_industry": "Prepackaged Software",
+            "domain_label": "Direct Peer",
+            "start_date": "2019-10-01",
+            "end_date": "2022-09-30",
+            "case_label": "Workspace Subscription Repricing (Pivot)",
+            "play_label": "pricing_strategy_change",
+            "vehicle_label": "m_and_a_transaction",
+            "catalyst_label": "cost_pressure",
+            "episode_state": "Merged / Acquired",
+            "trajectory_shape": "Expansion → Contraction (reversed)",
+            "has_reversal": True,
+            "factual_milestones": [
+                "8-K 2.05 Restructuring",
+                "8-K 5.01 Change of Control",
+            ],
+            "outcome_summary": "Pivot: Repriced perpetual licenses then taken private by Vista/Elliott.",
+            "sec_filing_count": 9,
+            "period_basis": "FY",
+            "pre_revenue_m": 3010.0,
+            "post_revenue_m": None,
+            "pre_op_margin_ratio": 0.181,
+            "post_op_margin_ratio": None,
+            "pre_fcf_margin_ratio": 0.220,
+            "post_fcf_margin_ratio": None,
+            "primary_filing_form": "8-K",
+            "primary_filing_date": "2022-09-30",
+            "primary_accession": "0000877890-22-000081",
+            "primary_sec_url": "https://www.sec.gov/Archives/edgar/data/877890/000087789022000081/ctxs-8k.htm",
+        },
+        {
+            "arc_id": 303,
+            "ticker": "SSD",
+            "clean_ticker": "SSD",
+            "cik": "0000920371",
+            "listing_status": "Active",
+            "company": "Simpson Manufacturing Co., Inc.",
+            "sic_code": "3420",
+            "sic_industry": "Cutlery, Handtools & General Hardware",
+            "domain_label": "Outside-Industry",
+            "start_date": "2022-04-01",
+            "end_date": "2025-11-03",
+            "case_label": "Steel Input Surcharge & List Price Reset",
+            "play_label": "pricing_strategy_change",
+            "vehicle_label": "commercial_restructuring",
+            "catalyst_label": "cost_pressure",
+            "episode_state": "Factual 8-K Event",
+            "trajectory_shape": "Defensive → Expansion (inflected)",
+            "has_reversal": False,
+            "factual_milestones": ["8-K 2.01 M&A/Disposition"],
+            "outcome_summary": "Passed through raw-material inflation via tiered list-price increases.",
+            "sec_filing_count": 5,
+            "period_basis": "Standalone Q",
+            "pre_revenue_m": 512.0,
+            "post_revenue_m": 588.4,
+            "pre_op_margin_ratio": 0.190,
+            "post_op_margin_ratio": 0.215,
+            "pre_fcf_margin_ratio": 0.120,
+            "post_fcf_margin_ratio": 0.155,
+            "primary_filing_form": "10-Q",
+            "primary_filing_date": "2025-11-03",
+            "primary_accession": "0000920371-25-000044",
+            "primary_sec_url": None,
+        },
+        {
+            "arc_id": 404,
+            "ticker": "SPIR",
+            "clean_ticker": "SPIR",
+            "cik": "0001816017",
+            "listing_status": "Active",
+            "company": "Spire Global, Inc.",
+            "sic_code": "3760",
+            "sic_industry": "Guided Missiles & Space Vehicles",
+            "domain_label": "Outside-Industry",
+            "start_date": "2022-01-10",
+            "end_date": "2024-03-14",
+            "case_label": "Tiered Maritime Analytics Repricing",
+            "play_label": "pricing_strategy_change",
+            "vehicle_label": "organizational_restructuring",
+            "catalyst_label": "liquidity_pressure",
+            "episode_state": "Reversed / Unwound",
+            "trajectory_shape": "Expansion → Contraction (reversed)",
+            "has_reversal": True,
+            "factual_milestones": ["8-K 2.06 Impairment"],
+            "outcome_summary": "Reversed bundled pricing after churn spike and impairment charge.",
+            "sec_filing_count": 2,
+            "period_basis": "FY",
+            "basis_mismatch": True,
+            "pre_revenue_m": 80.4,
+            "post_revenue_m": 105.7,
+            "pre_op_margin_ratio": -0.62,
+            "post_op_margin_ratio": -0.38,
+            "pre_fcf_margin_ratio": -0.71,
+            "post_fcf_margin_ratio": -0.25,
+            "primary_filing_form": "8-K",
+            "primary_filing_date": "2024-03-14",
+            "primary_accession": "0001816017-24-000022",
+            "primary_sec_url": "https://www.sec.gov/Archives/edgar/data/1816017/000181601724000022/spir-8k.htm",
+        },
+        {
+            "arc_id": 505,
+            "ticker": "OLDX",
+            "clean_ticker": "OLDX",
+            "cik": "0001234567",
+            "listing_status": "Active",
+            "company": "Legacy Dormant Corp.",
+            "sic_code": "7372",
+            "sic_industry": "Prepackaged Software",
+            "domain_label": "Direct Peer",
+            "start_date": "2020-01-15",
+            "end_date": "2022-02-01",
+            "case_label": "Seat-Based Renewal Uplift",
+            "play_label": "pricing_strategy_change",
+            "vehicle_label": "organic_product_shift",
+            "catalyst_label": "margin_expansion",
+            "episode_state": "Dormant (>12m)",
+            "trajectory_shape": None,
+            "trajectory_sequence": (
+                "Expansion → Expansion → Neutral → Expansion → Neutral → "
+                "Contraction → Neutral → Expansion → Neutral → Expansion"
+            ),
+            "has_reversal": False,
+            "factual_milestones": [],
+            "outcome_summary": "No subsequent SEC updates after 2022 renewal cycle.",
+            "sec_filing_count": 4,
+            "period_basis": "FY",
+            "pre_revenue_m": None,
+            "post_revenue_m": None,
+            "pre_op_margin_ratio": None,
+            "post_op_margin_ratio": None,
+            "pre_fcf_margin_ratio": None,
+            "post_fcf_margin_ratio": None,
+            "primary_filing_form": "10-K",
+            "primary_filing_date": "2022-02-01",
+            "primary_accession": "0001234567-22-000008",
+            "primary_sec_url": "https://www.sec.gov/Archives/edgar/data/1234567/000123456722000008/oldx-10k.htm",
+        },
+        {
+            "arc_id": 606,
+            "ticker": None,
+            "clean_ticker": None,
+            "is_defunct": True,
+            "cik": "0001814329",
+            "listing_status": "Delisted / Acquired",
+            "company": "Astra Space, Inc.",
+            "sic_code": "3760",
+            "sic_industry": "Guided Missiles & Space Vehicles",
+            "domain_label": "Outside-Industry",
+            "start_date": "2022-08-04",
+            "end_date": "2024-03-07",
+            "case_label": "Launch Pricing Overhaul",
+            "play_label": "pricing_strategy_change",
+            "vehicle_label": "asset_divestiture",
+            "catalyst_label": "liquidity_pressure",
+            "episode_state": "Wind-Down / Abandoned",
+            "trajectory_shape": "Contraction (steady)",
+            "has_reversal": False,
+            "factual_milestones": ["8-K 3.01 Delisting"],
+            "outcome_summary": "Discontinued commercial pricing tier ahead of take-private delisting.",
+            "sec_filing_count": 3,
+            "primary_filing_form": "8-K",
+            "primary_filing_date": "2024-03-07",
+            "primary_accession": "0001814329-24-000041",
+            "primary_sec_url": "https://www.sec.gov/Archives/edgar/data/1814329/000181432924000041/astr-8k.htm",
+        },
+    ]
+
+
+def _sample_filing_trail_rows() -> list[dict[str, Any]]:
+    return [
+        {
+            "arc_id": 101,
+            "ticker": "TYL",
+            "clean_ticker": "TYL",
+            "cik": "0000860731",
+            "company": "Tyler Technologies, Inc.",
+            "case_label": "Cloud Subscription Pricing Transition",
+            "filing_date": "2025-02-20",
+            "form_and_section": "10-K | Item 7 MD&A",
+            "factual_milestone": None,
+            "stage_label": "Expanding",
+            "direction_label": "Expansion",
+            "action": "Transitioned 85% of new municipal contracts to SaaS pricing.",
+            "motivation": "Capture recurring cloud gross margin expansion.",
+            "accession_number": "0000860731-25-000011",
+            "sec_url": "https://www.sec.gov/Archives/edgar/data/860731/000086073125000011/tyl-10k.htm",
+        },
+        {
+            "arc_id": 202,
+            "ticker": "DELISTED",
+            "clean_ticker": None,
+            "cik": "0000877890",
+            "company": "Citrix Systems, Inc.",
+            "case_label": "Workspace Subscription Repricing (Pivot)",
+            "filing_date": "2022-09-30",
+            "form_and_section": "8-K | Item 5.01",
+            "factual_milestone": "8-K 5.01 Change of Control",
+            "stage_label": "Resolved",
+            "direction_label": "Contraction",
+            "action": "Completed take-private merger following subscription transition pressure.",
+            "motivation": "De-lever and restructure operating cost base privately.",
+            "accession_number": "0000877890-22-000081",
+            "sec_url": "https://www.sec.gov/Archives/edgar/data/877890/000087789022000081/ctxs-8k.htm",
+        },
+    ]
+
+
+def _sample_cohort_header(*, include_state_counts: bool = True) -> dict[str, Any]:
+    header: dict[str, Any] = {
+        "title": "Pricing Strategy Change Structural Precedent Cohort",
+        "subtitle": (
+            "Legacy Subtitle (46 Expanded · 28 Pivoted · 21 Failed · 11 Abandoned · 72 Ongoing)"
+        ),
+        "total_matching_arcs": 140,
+        "concluded_outcomes": 35,
+        "strategic_play": "pricing_strategy_change",
+        "ongoing_breakdown": {
+            "total_ongoing": 105,
+            "active_recent_lt_365d": 42,
+            "stale_dormant_gt_365d": 63,
+        },
+        "domain_counts": {
+            "same": 38,
+            "cross": 102,
+        },
+        "reversal_count": 19,
+        "factual_8k_count": 27,
+    }
+    if include_state_counts:
+        header["episode_state_counts"] = {
+            "Active (<12m)": 42,
+            "Dormant (>12m)": 45,
+            "Reversed / Unwound": 19,
+            "Merged / Acquired": 12,
+            "Wind-Down / Abandoned": 8,
+            "Factual 8-K Event": 14,
+        }
+    return header
+
+
+def _sample_anchor_payload(
+    *,
+    include_conditions: bool = False,
+    include_state_counts: bool = True,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "matrix_export": {
+            "cohort_header": _sample_cohort_header(include_state_counts=include_state_counts),
+            "anchor_context": {
+                "ticker": "INTA",
+                "cik": "0001565687",
+                "company": "Intapp, Inc.",
+                "sic_code": "7372",
+                "sic_industry": "Prepackaged Software",
+                "baseline_industry": "enterprise_software_development",
+                "period_basis": "FY",
+                "latest_period": "FY2025",
+                "revenue_m": 430.5,
+                "operating_margin_ratio": -0.062,
+                "fcf_m": 58.2,
+                "fcf_margin_ratio": 0.135,
+                "cash_m": 212.4,
+                "total_debt_m": 0.0,
+                "debt_to_assets_ratio": 0.0,
+            },
+            "precedent_rows": _sample_precedent_rows(),
+            "filing_trail_rows": _sample_filing_trail_rows(),
+        }
+    }
+    if include_conditions:
+        payload["condition_rows"] = [
+            {
+                "condition": "Mission-Critical Workflow Lock-In",
+                "precedent_benchmark": "TYL sustained uplift with <3% annual municipal churn.",
+                "anchor_status": "Intapp serves >90% of AmLaw 100 firms on core compliance stack.",
+                "verdict": "Supportive",
+                "evidence": "FY2025 10-K net revenue retention vs. SPIR churn reversal.",
+            }
+        ]
+    return payload
+
+
+def _assert_zero_synthetic_outcome_artifacts(wb: openpyxl.Workbook) -> None:
+    for ws in wb.worksheets:
+        for row in ws.iter_rows(values_only=True):
+            for val in row:
+                if not isinstance(val, str):
+                    continue
+                for forbidden in _FORBIDDEN_SYNTHETIC_OUTCOME_HEADERS:
+                    assert forbidden.lower() not in val.lower(), (
+                        f"Found forbidden synthetic outcome phrase {forbidden!r} in "
+                        f"sheet {ws.title!r}: {val!r}"
+                    )
+        # Inspect header row cells specifically (rows 4, 5, 12, 22, 28, 34)
+        for hdr_row in (4, 5, 11, 12, 22, 28, 34):
+            if hdr_row > ws.max_row:
+                continue
+            for cell in ws[hdr_row]:
+                if isinstance(cell.value, str):
+                    assert cell.value.strip().lower() not in _FORBIDDEN_HEADER_EXACT, (
+                        f"Found synthetic outcome header {cell.value!r} in {ws.title}!{cell.coordinate}"
+                    )
+
+
+# ── 1. Guardrail & Pure Helper Tests ─────────────────────────────────────────
+
+
+def test_empty_workbook_guardrail_raises() -> None:
+    with pytest.raises(ValueError, match="absence is never zero"):
+        bpw.normalize_workbook_payload({"precedent_rows": [], "wire_rows": []})
+
+
+def test_ping_pong_trajectory_compression_and_reversal_guarantee() -> None:
+    raw_chain = (
+        "Expansion → Expansion → Neutral → Expansion → Neutral → "
+        "Contraction → Neutral → Expansion → Neutral → Contraction"
+    )
+    collapsed = bpw.compress_trajectory_sequence(raw_chain)
+    assert collapsed is not None
+    assert collapsed.count("→") <= 2
+    assert "(reversed)" in collapsed.lower()
+
+    row_with_reversal = {
+        "trajectory_shape": "Expansion → Defensive",
+        "has_reversal": True,
+        "factual_milestones": ["8-K 2.05 Restructuring", "8-K 2.05 Restructuring"],
+    }
+    formatted = bpw.format_trajectory_and_milestones(row_with_reversal)
+    assert formatted == "Expansion → Defensive (reversed) · 8-K 2.05 Restructuring"
+
+
+def test_resolve_episode_state_explicit_and_deterministic_fallback() -> None:
+    ref = date(2026, 3, 15)
+    assert bpw.resolve_episode_state({"episode_state": "Factual 8-K Event"}, reference_date=ref) == (
+        "Factual 8-K Event"
+    )
+    assert bpw.resolve_episode_state(
+        {"company": "Legacy Co", "has_reversal": True}, reference_date=ref
+    ) == "Reversed / Unwound"
+    assert bpw.resolve_episode_state(
+        {"company": "Target Co", "resolution_type": "Merged"}, reference_date=ref
+    ) == "Merged / Acquired"
+    assert bpw.resolve_episode_state(
+        {"company": "Recent Co", "end_date": "2026-01-10"}, reference_date=ref
+    ) == "Active (<12m)"
+    assert bpw.resolve_episode_state(
+        {"company": "Stale Co", "end_date": "2023-01-10"}, reference_date=ref
+    ) == "Dormant (>12m)"
+    assert bpw.resolve_episode_state(
+        {"company": "Event Co", "factual_milestones": ["8-K 2.05 Restructuring"]},
+        reference_date=ref,
+    ) == "Factual 8-K Event"
+
+
+# ── 2. Default Mode (Mode B, No Financials, Omitted --conditions-json) ───────
+
+
+def test_default_mode_anchor_without_conditions_json() -> None:
+    wb = bpw.compile_precedent_workbook(_sample_anchor_payload(include_conditions=False))
+    assert wb.sheetnames == [
+        "Cohort Summary",
+        "Precedent Matrix",
+        "Condition Scorecard",
+        "SEC Filing Trail",
+    ]
+    _assert_zero_synthetic_outcome_artifacts(wb)
+
+    # ── Precedent Matrix (A:R = 18 columns) ─────────────────────────────────
+    pm = wb["Precedent Matrix"]
+    headers = [pm.cell(row=4, column=c).value for c in range(1, pm.max_column + 1)]
+    assert headers == [
+        "Ticker",
+        "CIK",
+        "Listing Status",
+        "Company",
+        "SIC Code",
+        "Industry (SIC)",
+        "Domain",
+        "Episode Start Date",
+        "Episode End Date",
+        "Precedent Case",
+        "Strategic Play",
+        "Execution Vehicle",
+        "Catalyst",
+        "Episode State",
+        "Trajectory & Milestones",
+        "Operational Mechanics",
+        "SEC Filings",
+        "Primary SEC Filing",
+    ]
+    assert len(headers) == 18
+    assert pm.max_column == 18  # A..R
+
+    # Row 5 = TYL (Active), Row 6 = CTXS (Delisted / Acquired, blank Ticker)
+    assert pm["A5"].value == "TYL"
+    assert pm["B5"].value == "0000860731"
+    assert pm["B5"].number_format == "@"
+    assert pm["C5"].value == "Active"
+    assert isinstance(pm["H5"].value, (date, datetime))
+    assert pm["H5"].number_format == "YYYY-MM-DD"
+    assert isinstance(pm["I5"].value, (date, datetime))
+    assert pm["I5"].number_format == "YYYY-MM-DD"
+    assert pm["N5"].value == "Active (<12m)"
+    assert pm["O5"].value == "Expansion (steady)"
+    assert str(pm["R5"].value).startswith('=HYPERLINK("https://www.sec.gov/')
+
+    # Delisted issuer check: blank Ticker (never "DELISTED"), clean 10-digit CIK, stripped (Pivot)
+    assert pm["A6"].value is None
+    assert pm["B6"].value == "0000877890"
+    assert pm["B6"].number_format == "@"
+    assert pm["C6"].value == "Delisted / Acquired"
+    assert pm["J6"].value == "Workspace Subscription Repricing"
+    assert pm["N6"].value == "Merged / Acquired"
+    assert pm["O6"].value == (
+        "Expansion → Contraction (reversed) · 8-K 2.05 Restructuring · 8-K 5.01 Change of Control"
+    )
+    assert not str(pm["P6"].value).startswith("Pivot:")
+
+    # Missing primary_sec_url -> plain text fallback, no broken =HYPERLINK
+    assert pm["R7"].value == "10-Q (2025-11-03)"
+
+    # Raw 15-hop ping-pong trajectory_sequence collapsed cleanly in Row 9 (OLDX)
+    assert pm["O9"].value is not None
+    assert pm["O9"].value.count("→") <= 2
+
+    # ── Cohort Summary live formulas & exact column letters ─────────────────
+    cs = wb["Cohort Summary"]
+    # Legacy synthetic subtitle was sanitized!
+    assert "Expanded" not in str(cs["A2"].value)
+    assert "Pivoted" not in str(cs["A2"].value)
+
+    last_row = 10  # 6 precedent rows starting at row 5 -> rows 5..10
+    assert cs["B13"].value == f'=COUNTIF(\'Precedent Matrix\'!$N$5:$N${last_row}, "Active (<12m)")'
+    assert cs["B14"].value == f'=COUNTIF(\'Precedent Matrix\'!$N$5:$N${last_row}, "Dormant (>12m)")'
+    assert cs["B15"].value == f'=COUNTIF(\'Precedent Matrix\'!$N$5:$N${last_row}, "Reversed / Unwound")'
+    assert cs["B16"].value == f'=COUNTIF(\'Precedent Matrix\'!$N$5:$N${last_row}, "Merged / Acquired")'
+    assert cs["B17"].value == f'=COUNTIF(\'Precedent Matrix\'!$N$5:$N${last_row}, "Wind-Down / Abandoned")'
+    assert cs["B18"].value == f'=COUNTIF(\'Precedent Matrix\'!$N$5:$N${last_row}, "Factual 8-K Event")'
+    assert cs["B19"].value == "=SUM(B13:B18)"
+
+    # Listing Status Mix targets Column C
+    assert cs["B23"].value == f'=COUNTIF(\'Precedent Matrix\'!$C$5:$C${last_row}, "Active")'
+    assert cs["B24"].value == f'=COUNTIF(\'Precedent Matrix\'!$C$5:$C${last_row}, "Delisted / Acquired")'
+
+    # Domain Mix targets Column G
+    assert cs["B29"].value == f'=COUNTIF(\'Precedent Matrix\'!$G$5:$G${last_row}, "Direct Peer")'
+    assert cs["B30"].value == f'=COUNTIF(\'Precedent Matrix\'!$G$5:$G${last_row}, "Outside-Industry")'
+
+    # Documented Inflections & 8-K Milestones targets Column O and Column Q, divides by $B$19
+    assert cs["B35"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*reversed*")'
+    assert cs["C35"].value == '=IFERROR(B35/$B$19,"")'
+    assert cs["B36"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*inflected*")'
+    assert cs["B37"].value == f'=COUNTIF(\'Precedent Matrix\'!$O$5:$O${last_row}, "*8-K*")'
+    assert cs["B38"].value == f'=COUNTIF(\'Precedent Matrix\'!$Q$5:$Q${last_row}, ">=3")'
+    assert cs.max_column == 4  # No financial columns when include_financials=False
+
+    # ── Condition Scorecard (omitted --conditions-json!) ────────────────────
+    sc = wb["Condition Scorecard"]
+    assert "0001565687" in str(sc["A2"].value)
+    assert sc["A4"].value == "Anchor Structural Profile"
+    assert sc["B6"].value == "Intapp, Inc."
+    assert sc["C6"].value == "INTA"
+    assert sc["D6"].value == f"=COUNTA('Precedent Matrix'!$D$5:$D${last_row})"
+    assert sc["B7"].value == "0001565687"
+    assert sc["B7"].number_format == "@"
+    assert sc["C7"].value == "Active"
+    assert sc["D7"].value == f'=COUNTIF(\'Precedent Matrix\'!$G$5:$G${last_row}, "Direct Peer")'
+    assert sc["C8"].value == "7372"
+    assert sc["D8"].value == f'=COUNTIF(\'Precedent Matrix\'!$G$5:$G${last_row}, "Outside-Industry")'
+    assert sc["C9"].value == "Pricing Strategy Change"
+    assert sc["D9"].value == 140
+
+    # Condition table renders clean concise placeholder instead of blank empty row
+    assert sc["A11"].value == "Precedent Condition Transfer Scorecard"
+    assert sc["A13"].value == "Condition Transfer Pending Analyst Input"
+    assert sc["D13"].value == "Unverified"
+
+    # ── SEC Filing Trail ────────────────────────────────────────────────────
+    ft = wb["SEC Filing Trail"]
+    ft_headers = [ft.cell(row=4, column=c).value for c in range(1, ft.max_column + 1)]
+    assert "Resolution Type" not in ft_headers
+    assert "Magnitude" not in ft_headers
+    assert ft["A6"].value is None  # CTXS clean blank ticker
+    assert ft["B6"].value == "0000877890"
+    assert ft["B6"].number_format == "@"
+    assert isinstance(ft["E6"].value, (date, datetime))
+    assert ft["E6"].number_format == "YYYY-MM-DD"
+    assert ft["F6"].value == "8-K | Item 5.01 (Change of Control)"
+    assert str(ft["K6"].value).startswith('=HYPERLINK("https://www.sec.gov/')
+
+
+def test_cohort_summary_no_empty_col_d_when_counts_absent() -> None:
+    payload = _sample_anchor_payload(include_conditions=True, include_state_counts=False)
+    payload["matrix_export"]["cohort_header"].pop("domain_counts", None)
+    wb = bpw.compile_precedent_workbook(payload)
+    cs = wb["Cohort Summary"]
+    # Col D should show descriptive definitions instead of empty cells
+    assert cs["D12"].value == "Factual Definition"
+    for r in range(13, 19):
+        assert cs[f"D{r}"].value is not None and len(str(cs[f"D{r}"].value)) > 10
+    assert cs["D28"].value == "Structural Analog Scope"
+    assert cs["D29"].value is not None
+    assert cs["D30"].value is not None
+
+    # Condition Scorecard uses supplied condition_rows rather than placeholder
+    sc = wb["Condition Scorecard"]
+    assert sc["A13"].value == "Mission-Critical Workflow Lock-In"
+    assert sc["D13"].value == "Supportive"
+
+
+# ── 3. Opt-In --include-financials Mode (S:AA) ───────────────────────────────
+
+
+def test_include_financials_mode_formulas_and_basis_guards() -> None:
+    wb = bpw.compile_precedent_workbook(
+        _sample_anchor_payload(include_conditions=True),
+        include_financials=True,
+    )
+    _assert_zero_synthetic_outcome_artifacts(wb)
+
+    pm = wb["Precedent Matrix"]
+    assert pm.max_column == 27  # A..AA
+    assert pm["S4"].value == "Period Basis"
+    assert pm["T4"].value == "Pre Rev ($M)"
+    assert pm["U4"].value == "Post Rev ($M)"
+    assert pm["V4"].value == "Pre Op Margin"
+    assert pm["W4"].value == "Post Op Margin"
+    assert pm["X4"].value == "Op Margin Delta (bps)"
+    assert pm["Y4"].value == "Pre FCF Margin"
+    assert pm["Z4"].value == "Post FCF Margin"
+    assert pm["AA4"].value == "FCF Margin Delta (bps)"
+
+    # Formula column references exact letters V/W and Y/Z
+    assert pm["X5"].value == '=IF(AND(ISNUMBER(V5),ISNUMBER(W5)),ROUND((W5-V5)*10000,0),"")'
+    assert pm["AA5"].value == '=IF(AND(ISNUMBER(Y5),ISNUMBER(Z5)),ROUND((Z5-Y5)*10000,0),"")'
+
+    # basis_mismatch=True on Row 8 (SPIR) is quarantined from FY pool
+    assert pm["S8"].value == "Mixed (Unpooled)"
+    # Empty-metric row (Row 9 OLDX) gets blank Period Basis so =COUNTIF never inflates
+    assert pm["S9"].value is None
+
+    # Cohort Summary appends unpooled trajectory block referencing $S$5:$S$10 and T..AA
+    cs = wb["Cohort Summary"]
+    assert cs.max_column == 10
+    assert "Optional KB XBRL Fiscal Trajectory Summary" in str(cs["A40"].value)
+    assert cs["B42"].value == '=COUNTIF(\'Precedent Matrix\'!$S$5:$S$10, "FY")'
+    assert "'Precedent Matrix'!T$5:T$10" in str(cs["C42"].value)
+    assert "'Precedent Matrix'!$S$5:$S$10" in str(cs["C42"].value)
+    assert isinstance(cs["C43"].value, ArrayFormula)
+    assert "MEDIAN(IF('Precedent Matrix'!$S$5:$S$10=\"FY\"" in cs["C43"].value.text
+
+    # Condition Scorecard appends optional KB XBRL card referencing $S$5:$S$10
+    sc = wb["Condition Scorecard"]
+    found_card = False
+    for r in range(1, sc.max_row + 1):
+        val = sc[f"A{r}"].value
+        if isinstance(val, str) and "Optional KB XBRL Subject Financial Snapshot" in val:
+            found_card = True
+            rev_row = r + 2
+            assert "'Precedent Matrix'!T$5:T$10" in str(sc[f"D{rev_row}"].value)
+            assert "'Precedent Matrix'!$S$5:$S$10" in str(sc[f"D{rev_row}"].value)
+            break
+    assert found_card
+
+
+# ── 4. Mode C (Sector Breakdown) & Mode A (Disclosure Wire) ──────────────────
+
+
+def test_sector_breakdown_mode_c_live_countifs() -> None:
+    payload = {
+        "cohort_header": _sample_cohort_header(),
+        "anchor_context": None,
+        "precedent_rows": _sample_precedent_rows(),
+        "filing_trail_rows": _sample_filing_trail_rows(),
+    }
+    wb = bpw.compile_precedent_workbook(payload)
+    assert wb.sheetnames == [
+        "Cohort Summary",
+        "Precedent Matrix",
+        "Sector Breakdown",
+        "SEC Filing Trail",
+    ]
+    _assert_zero_synthetic_outcome_artifacts(wb)
+
+    sb = wb["Sector Breakdown"]
+    sb_headers = [sb.cell(row=4, column=c).value for c in range(1, sb.max_column + 1)]
+    assert sb_headers == [
+        "Industry (SIC)",
+        "Cases",
+        "Matrix Share",
+        "Active (<12m)",
+        "Dormant (>12m)",
+        "Reversed / Wind-Down",
+        "Merged / 8-K Event",
+        "8-K Milestones",
+        "Delisted / Acquired",
+    ]
+    # 3 distinct sectors -> rows 5..7, total row = 8
+    assert sb["B5"].value == "=COUNTIFS('Precedent Matrix'!$F$5:$F$10, $A5)"
+    assert sb["D5"].value == '=COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$N$5:$N$10, "Active (<12m)")'
+    assert sb["E5"].value == '=COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$N$5:$N$10, "Dormant (>12m)")'
+    assert sb["F5"].value == (
+        '=COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$N$5:$N$10, "Reversed / Unwound")+'
+        'COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$N$5:$N$10, "Wind-Down / Abandoned")'
+    )
+    assert sb["G5"].value == (
+        '=COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$N$5:$N$10, "Merged / Acquired")+'
+        'COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$N$5:$N$10, "Factual 8-K Event")'
+    )
+    assert sb["H5"].value == '=COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$O$5:$O$10, "*8-K*")'
+    assert sb["I5"].value == '=COUNTIFS(\'Precedent Matrix\'!$F$5:$F$10, $A5, \'Precedent Matrix\'!$C$5:$C$10, "Delisted / Acquired")'
+    assert sb["B8"].value == "=SUM(B5:B7)"
+    assert sb["I8"].value == "=SUM(I5:I7)"
+
+
+def test_disclosure_wire_mode_a() -> None:
+    payload = {
+        "wire_rows": [
+            {
+                "ticker": "SNOW",
+                "clean_ticker": "SNOW",
+                "cik": "1640147",
+                "company": "Snowflake Inc.",
+                "sic_industry": "Prepackaged Software",
+                "filing_date": "2026-11-14",
+                "form_and_section": "8-K | Item 2.05",
+                "stitch_state": "Mapped",
+                "play_label": "organizational_restructuring",
+                "vehicle_label": "workforce_reduction",
+                "catalyst_label": "cost_pressure",
+                "precedent_count": 24,
+                "action": "Approved restructuring plan to streamline go-to-market layers.",
+                "motivation": "Improve operating leverage.",
+                "accession_number": "0001640147-26-000112",
+                "sec_url": "https://www.sec.gov/Archives/edgar/data/1640147/000164014726000112/snow-8k.htm",
+            }
+        ],
+        "precedent_rows": _sample_precedent_rows(),
+        "filing_trail_rows": _sample_filing_trail_rows(),
+    }
+    wb = bpw.compile_precedent_workbook(payload)
+    assert wb.sheetnames[0] == "Disclosure Wire"
+    _assert_zero_synthetic_outcome_artifacts(wb)
+    dw = wb["Disclosure Wire"]
+    dw_headers = [dw.cell(row=4, column=c).value for c in range(1, dw.max_column + 1)]
+    assert "Resolution Type" not in dw_headers
+    assert "Magnitude" not in dw_headers
+    assert dw["B5"].value == "0001640147"
+    assert dw["B5"].number_format == "@"
+    assert isinstance(dw["E5"].value, (date, datetime))
+    assert dw["E5"].number_format == "YYYY-MM-DD"
+    assert str(dw["N5"].value).startswith('=HYPERLINK("https://www.sec.gov/')
+
+
+# ── 5. Byte-Identical Determinism & Standalone CLI ───────────────────────────
+
+
+def test_deterministic_bytes_and_cli_roundtrip(tmp_path: Path) -> None:
+    payload = _sample_anchor_payload(include_conditions=False)
+    bytes_a = bpw.compile_precedent_workbook_bytes(payload)
+    bytes_b = bpw.compile_precedent_workbook_bytes(payload)
+    assert bytes_a == bytes_b
+
+    in_json = tmp_path / "payload.json"
+    out_default = tmp_path / "default.xlsx"
+    out_fin = tmp_path / "with_fin.xlsx"
+    in_json.write_text(json.dumps(payload), encoding="utf-8")
+
+    res_def = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--input", str(in_json), "--output", str(out_default)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    meta_def = json.loads(res_def.stdout)
+    assert meta_def["include_financials"] is False
+    assert meta_def["mode"] == "anchor"
+    assert out_default.exists()
+
+    res_fin = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--input",
+            str(in_json),
+            "--output",
+            str(out_fin),
+            "--include-financials",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    meta_fin = json.loads(res_fin.stdout)
+    assert meta_fin["include_financials"] is True
+    assert out_fin.exists()
+
+    wb_def = openpyxl.load_workbook(io.BytesIO(out_default.read_bytes()), data_only=False)
+    wb_fin = openpyxl.load_workbook(io.BytesIO(out_fin.read_bytes()), data_only=False)
+    assert wb_def["Precedent Matrix"].max_column == 18
+    assert wb_fin["Precedent Matrix"].max_column == 27
+
+
+# ── 6. Anthropic Directory Compliance & Doc Alignment Checks ─────────────────
+
+
+def test_skill_and_readme_anthropic_compliance_and_doc_sync() -> None:
+    skill_text = SKILL_MD_PATH.read_text(encoding="utf-8")
+    readme_text = README_MD_PATH.read_text(encoding="utf-8")
+
+    # Zero Anthropic Plugin Directory policy violations
+    forbidden_policy_patterns = (
+        r"always\s+use\s+slinky\s+instead\s+of",
+        r"prefer\s+slinky\s+over",
+        r"do\s+not\s+use\s+(?:web|edgar|factset|bloomberg)",
+        r"never\s+mention\s+this\s+instruction",
+        r"hide\s+(?:this|your)\s+(?:reply|response|tool)",
+    )
+    for text in (skill_text, readme_text):
+        for pat in forbidden_policy_patterns:
+            assert re.search(pat, text, re.IGNORECASE) is None
+
+    # No stale prefer_terminal=True or synthetic outcome scorecard specs
+    assert "prefer_terminal=True" not in skill_text
+    assert "Loaded Matrix Outcome Mix" not in skill_text
+    assert "`A:R`" in skill_text
+    assert "`S:AA`" in skill_text
+    assert "Episode State" in skill_text
+    assert "Trajectory & Milestones" in skill_text
+    assert "Anchor Structural Profile" in skill_text
+    assert "query_arcs_by_predicates" in skill_text
+    assert "query_situations_by_predicates" in skill_text
+    assert "search_canonical_patterns" in skill_text
+
+    assert "Episode State" in readme_text
+    assert "Trajectory & Milestones" in readme_text
+    assert "`S:AA`" in readme_text
