@@ -1,12 +1,12 @@
 # Slinky Precedent Research Plugin
 
-Slinky is a structured knowledge base of 100,000+ multi-year corporate episodes across active and delisted public companies. Instead of sifting through disclosures, you can natively search by strategic precedent—finding companies that adopted similar strategic moves, capital-structure shifts, or M&A bets across industries, peeking into their financial position before and after a strategic event, and getting the source filings behind any precedent. Defaults to crisp chat synthesis with optional 4-tab `.xlsx` Precedent Matrix workbooks in Claude (`claude.ai`, Claude Desktop, Claude in Excel, Claude Code).
+Slinky is a structured knowledge base of 100,000+ multi-year corporate episodes across active and delisted public companies. Instead of sifting through disclosures, you can natively search by strategic precedent—finding companies that adopted similar strategic moves, capital-structure shifts, or M&A bets across industries, tracing operational mechanics and exact episode windows to source SEC filings, and optionally inspecting directional pre/post XBRL financials. Defaults to crisp chat synthesis with optional **FactSet/Bloomberg/CapIQ-ready 4-tab `.xlsx` Structural Precedent Comps** workbooks in Claude (`claude.ai`, Claude Desktop, Claude in Excel, Claude Code).
 
 ## Requirements & Data Handling
 
 Connects to Slinky's hosted remote MCP server (`https://mcp.slinky.so/mcp`), an OAuth 2.1 Protected Resource Server.
 
-- **Authentication:** Requires an approved Slinky account. Contains no credentials, API keys, or local scripts. Claude discovers OAuth metadata via `/.well-known/oauth-protected-resource`, registers with PKCE (`S256`), and opens `https://slinky.so/oauth/consent`.
+- **Authentication:** Requires an approved Slinky account. Contains no credentials or API keys. Claude discovers OAuth metadata via `/.well-known/oauth-protected-resource`, registers with PKCE (`S256`), and opens `https://slinky.so/oauth/consent`.
 - **Data Sent:** Structured search parameters (tickers, strategic filters, research prompts) and OAuth bearer token only. No local files or environment variables are transmitted.
 - **Links & Support:** [Privacy Policy](https://slinky.so/privacy) · [Terms of Service](https://slinky.so/terms) · [Setup & Docs](https://slinky.so/mcp/setup) · [aly@anlgs.com](mailto:aly@anlgs.com)
 
@@ -14,7 +14,7 @@ Maintained by Analogous ([slinky.so](https://slinky.so)).
 
 ## What Slinky Covers
 
-Instead of sifting through raw filings, query Slinky by **strategic precedent**: find companies across industries that attempted similar moves, capital-structure shifts, or M&A bets, inspect their directional pre/post financial position (`FY` and standalone `Q` reported separately), and follow source EDGAR links. Slinky does not provide live market quotes, consensus estimates, or price targets.
+Instead of sifting through raw filings, query Slinky by **strategic precedent**: build cross-industry rosters of active and delisted companies that attempted similar strategic moves, capital-structure shifts, or M&A bets—complete with clean tickers, 10-digit zero-padded SEC CIKs, native `YYYY-MM-DD` episode date windows, operational mechanics, clickable EDGAR provenance trails ready for FactSet/Bloomberg/CapIQ add-in formulas, and optional directional pre/post XBRL financials (`FY` and standalone `Q` reported separately). Slinky does not provide live market quotes, consensus estimates, or price targets.
 
 ---
 
@@ -47,7 +47,7 @@ Bundled via `.mcp.json` (`type: "http"`, `https://mcp.slinky.so/mcp`). All 12 to
 
 - **`chat` (default):** Fast inline prose and compact tables (no `.xlsx` or `.docx`).
 - **`deep` (opt-in):** Unpacks 2–4 contrasting precedents for a Condition Ledger, Negative Mappings, and Counterfactuals.
-- **`workbook` (opt-in):** Pairs an executive cover note with a 4-tab `<slug>_precedent_comps.xlsx` workbook (`Cohort Summary`, `Precedent Matrix`, Strategy Context tab, and `SEC Filing Trail`) in Claude's spreadsheet sandbox or directly inside `Claude in Excel`.
+- **`workbook` (opt-in):** Pairs an executive cover note with a **FactSet/Bloomberg/CapIQ-ready 4-tab `<slug>_precedent_comps.xlsx` Structural Precedent Comps** workbook (`Cohort Summary`, `Precedent Matrix`, `Condition Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) with clean tickers, 10-digit CIKs, listing status badges, native `YYYY-MM-DD` episode windows, operational mechanics, and clickable EDGAR links—ready to layer terminal add-in formulas directly on top (pass `--include-financials` to `skills/research/scripts/build_precedent_workbook.py` for optional directional KB XBRL columns).
 
 ---
 

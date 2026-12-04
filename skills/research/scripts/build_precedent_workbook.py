@@ -1,0 +1,3559 @@
+#!/usr/bin/env python3
+"""Deterministic openpyxl Precedent Matrix Workbook compiler and standalone CLI.
+
+Compiles FactSet/Bloomberg/CapIQ-ready structural precedent workbooks from Slinky
+KB ``matrix_export`` or ``wire_rows`` JSON payloads: clean tickers (never literal
+``"DELISTED"``), 10-digit zero-padded SEC CIKs, separate listing status badges,
+native ``YYYY-MM-DD`` Excel episode date windows, operational mechanics, evidence
+counts, and clickable EDGAR hyperlinks. KB XBRL financial columns/sections are
+strictly opt-in via ``include_financials=True`` / ``--include-financials``.
+
+Requires ONLY the Python standard library and ``openpyxl`` so this script runs
+identically inside an installed plugin directory, Claude Desktop's sandbox, or
+local analyst environments without external package dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import math
+import re
+import sys
+import textwrap
+import zipfile
+from abc import ABC, abstractmethod
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.workbook import Workbook
+from openpyxl.worksheet.formula import ArrayFormula
+from openpyxl.worksheet.worksheet import Worksheet
+
+# ── Institutional Styling Constants ──────────────────────────────────────────
+
+FONT_FAMILY = "Calibri"
+
+COLOR_TITLE = "1A1A1A"
+COLOR_SUBTITLE = "5A5A5A"
+COLOR_NAVY_HEADER_BG = "1F3864"
+COLOR_HEADER_TEXT = "FFFFFF"
+COLOR_SUBSECTION_BG = "F2F4F8"
+COLOR_ZEBRA_BG = "FAFBFC"
+COLOR_WHITE_BG = "FFFFFF"
+
+COLOR_INPUT_BLUE = "0000FF"
+COLOR_FORMULA_BLACK = "1A1A1A"
+COLOR_CROSS_SHEET_GREEN = "008000"
+COLOR_HYPERLINK_BLUE = "0B5394"
+
+COLOR_BORDER_SUBTLE = "E0E0E0"
+COLOR_BORDER_SUMMARY = "9A9A9A"
+
+FMT_CURRENCY_M = '$#,##0.0"M"'
+FMT_PERCENT = "0.0%"
+FMT_BPS_DELTA = '+0" bps";-0" bps";0" bps"'
+FMT_INT = "#,##0"
+FMT_ISO_DATE = "YYYY-MM-DD"
+FMT_TEXT = "@"
+
+DETERMINISTIC_CREATED_AT = datetime(2026, 1, 1, 0, 0, 0)
+_DETERMINISTIC_ZIP_TIMESTAMP = (2026, 1, 1, 0, 0, 0)
+_DETERMINISTIC_ISO_UTC = "2026-01-01T00:00:00Z"
+
+_SNAKE_TOKEN_MAP: dict[str, str] = {
+    "m_and_a": "M&A",
+    "r_and_d": "R&D",
+    "sg_and_a": "SG&A",
+    "fp_and_a": "FP&A",
+}
+_ACRONYM_WORDS: dict[str, str] = {
+    "ai": "AI",
+    "api": "API",
+    "arr": "ARR",
+    "b2b": "B2B",
+    "b2c": "B2C",
+    "bps": "bps",
+    "capex": "CapEx",
+    "ceo": "CEO",
+    "cfo": "CFO",
+    "cik": "CIK",
+    "ebitda": "EBITDA",
+    "edgar": "EDGAR",
+    "erp": "ERP",
+    "eps": "EPS",
+    "eu": "EU",
+    "ev": "EV",
+    "fda": "FDA",
+    "fcf": "FCF",
+    "ftc": "FTC",
+    "fy": "FY",
+    "gaap": "GAAP",
+    "gpu": "GPU",
+    "ip": "IP",
+    "ipo": "IPO",
+    "ir": "IR",
+    "it": "IT",
+    "jv": "JV",
+    "kpi": "KPI",
+    "llm": "LLM",
+    "ma": "M&A",
+    "opex": "OpEx",
+    "pe": "PE",
+    "plg": "PLG",
+    "q1": "Q1",
+    "q2": "Q2",
+    "q3": "Q3",
+    "q4": "Q4",
+    "rd": "R&D",
+    "roi": "ROI",
+    "roic": "ROIC",
+    "saas": "SaaS",
+    "sec": "SEC",
+    "sic": "SIC",
+    "sku": "SKU",
+    "smb": "SMB",
+    "uk": "UK",
+    "us": "US",
+    "usa": "USA",
+    "xbrl": "XBRL",
+}
+
+_EMBEDDED_SNAKE_RE = re.compile(r"(?<![/\w.-])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![/\w.-])")
+_EDGAR_CIK_RE = re.compile(r"/edgar/data/0*(\d{1,10})(?:/|$)", re.IGNORECASE)
+_PLAIN_CIK_RE = re.compile(r"^(?:CIK\s*)?0*(\d{1,10})$", re.IGNORECASE)
+
+_NON_TICKER_SENTINELS: frozenset[str] = frozenset(
+    {"DELISTED", "NONE", "NULL", "N/A", "NA", "UNKNOWN", "-", "--"}
+)
+
+LISTING_ACTIVE_LABEL = "Active"
+LISTING_DELISTED_LABEL = "Delisted / Acquired"
+DELISTED_TICKER_LABEL = "DELISTED"
+
+_FINANCIAL_INPUT_KEYS: tuple[str, ...] = (
+    "pre_revenue_m",
+    "post_revenue_m",
+    "pre_op_margin_ratio",
+    "post_op_margin_ratio",
+    "pre_fcf_margin_ratio",
+    "post_fcf_margin_ratio",
+)
+
+
+def _humanize_snake_match(match: re.Match[str]) -> str:
+    token = match.group(0).lower()
+    if token in _SNAKE_TOKEN_MAP:
+        return _SNAKE_TOKEN_MAP[token]
+    normalized = token
+    for compound, replacement in _SNAKE_TOKEN_MAP.items():
+        normalized = normalized.replace(compound, replacement)
+    parts = [_ACRONYM_WORDS.get(part, part.capitalize()) for part in normalized.split("_") if part]
+    return " ".join(parts) or match.group(0)
+
+
+def humanize_label(value: Any) -> str | None:
+    """Convert standalone or embedded snake_case tokens into clean Title Case English."""
+    cleaned = clean_optional_str(value)
+    if cleaned is None:
+        return None
+    lower = cleaned.lower()
+    if lower in _SNAKE_TOKEN_MAP:
+        return _SNAKE_TOKEN_MAP[lower]
+    return _EMBEDDED_SNAKE_RE.sub(_humanize_snake_match, cleaned)
+
+
+@dataclass(frozen=True)
+class BadgePalette:
+    """Foreground and fill hex pair for semantic institutional pills."""
+
+    fill_hex: str
+    font_hex: str
+    bold: bool = True
+
+
+BADGE_EXPANDED = BadgePalette(fill_hex="EDF7EF", font_hex="1E6B31")
+BADGE_ADVERSE = BadgePalette(fill_hex="FDF2F4", font_hex="B00020")
+BADGE_PIVOT = BadgePalette(fill_hex="FEF9EC", font_hex="8A6100")
+BADGE_OUTSIDE_DOMAIN = BadgePalette(fill_hex="EEF3FA", font_hex="1F3864")
+BADGE_NEUTRAL = BadgePalette(fill_hex="F2F4F8", font_hex="334155", bold=False)
+BADGE_DELISTED = BadgePalette(fill_hex="F2F4F8", font_hex="5A5A5A", bold=False)
+
+OUTCOME_BADGES: dict[str, BadgePalette] = {
+    "Expanded / Succeeded": BADGE_EXPANDED,
+    "Success": BADGE_EXPANDED,
+    "Succeeded": BADGE_EXPANDED,
+    "Expanded": BADGE_EXPANDED,
+    "Failed": BADGE_ADVERSE,
+    "Failure": BADGE_ADVERSE,
+    "Abandoned": BADGE_ADVERSE,
+    "Failed / Abandoned": BADGE_ADVERSE,
+    "Pivoted": BADGE_PIVOT,
+    "Pivot": BADGE_PIVOT,
+    "Merged": BADGE_NEUTRAL,
+    "Ongoing": BADGE_NEUTRAL,
+}
+
+DOMAIN_BADGES: dict[str, BadgePalette] = {
+    "Outside-Industry": BADGE_OUTSIDE_DOMAIN,
+    "Direct Peer": BADGE_NEUTRAL,
+}
+
+LISTING_STATUS_BADGES: dict[str, BadgePalette] = {
+    LISTING_ACTIVE_LABEL: BADGE_EXPANDED,
+    LISTING_DELISTED_LABEL: BADGE_DELISTED,
+}
+
+STITCH_BADGES: dict[str, BadgePalette] = {
+    "Mapped": BADGE_EXPANDED,
+    "Awaiting Stitch": BADGE_PIVOT,
+}
+
+VERDICT_BADGES: dict[str, BadgePalette] = {
+    "Supportive": BADGE_EXPANDED,
+    "Aligned": BADGE_EXPANDED,
+    "Favorable": BADGE_EXPANDED,
+    "Confirmed": BADGE_EXPANDED,
+    "Pass": BADGE_EXPANDED,
+    "Holds": BADGE_EXPANDED,
+    "Adverse": BADGE_ADVERSE,
+    "Broken": BADGE_ADVERSE,
+    "Breaks": BADGE_ADVERSE,
+    "Unfavorable": BADGE_ADVERSE,
+    "At Risk": BADGE_ADVERSE,
+    "Violated": BADGE_ADVERSE,
+    "Fail": BADGE_ADVERSE,
+    "Mixed": BADGE_PIVOT,
+    "Watch": BADGE_PIVOT,
+    "Conditional": BADGE_PIVOT,
+    "Unverified": BADGE_PIVOT,
+    "Partial": BADGE_PIVOT,
+}
+
+OUTCOME_CANONICAL_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Expanded / Succeeded", ("Expanded / Succeeded", "Success", "Succeeded", "Expanded")),
+    ("Pivoted", ("Pivoted", "Pivot")),
+    ("Failed", ("Failed", "Failure")),
+    ("Abandoned", ("Abandoned",)),
+    ("Merged", ("Merged", "Acquired")),
+    ("Ongoing", ("Ongoing",)),
+)
+
+LISTING_STATUS_CANONICAL_ROWS: tuple[tuple[str, str], ...] = (
+    (
+        LISTING_ACTIVE_LABEL,
+        "Joinable directly via Ticker or 10-digit CIK in FactSet, Bloomberg, or CapIQ",
+    ),
+    (
+        LISTING_DELISTED_LABEL,
+        "Historical/acquired issuer — join via 10-digit CIK; blank Ticker prevents formula errors",
+    ),
+)
+
+DOMAIN_CANONICAL_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Direct Peer", ("same", "direct peer", "direct_peer")),
+    ("Outside-Industry", ("cross", "outside-industry", "outside_industry")),
+)
+
+# Precedent Matrix column layout:
+#   A..Q (17 structural terminal-ready columns; always fixed across modes)
+#   R..Z (9 optional KB XBRL financial columns; appended ONLY when include_financials=True)
+_MATRIX_STRUCTURAL_COLUMN_KEYS: tuple[str, ...] = (
+    "ticker",
+    "cik",
+    "listing_status",
+    "company",
+    "sic_code",
+    "sic_industry",
+    "domain",
+    "start_date",
+    "end_date",
+    "case_label",
+    "play",
+    "vehicle",
+    "catalyst",
+    "outcome",
+    "outcome_summary",
+    "sec_filings",
+    "primary_sec_filing",
+)
+
+_MATRIX_FINANCIAL_COLUMN_KEYS: tuple[str, ...] = (
+    "period_basis",
+    "pre_rev",
+    "post_rev",
+    "pre_op_margin",
+    "post_op_margin",
+    "op_margin_delta",
+    "pre_fcf_margin",
+    "post_fcf_margin",
+    "fcf_margin_delta",
+)
+
+_MATRIX_ALL_COLUMN_KEYS: tuple[str, ...] = (
+    _MATRIX_STRUCTURAL_COLUMN_KEYS + _MATRIX_FINANCIAL_COLUMN_KEYS
+)
+
+MATRIX_COLS: dict[str, str] = {
+    key: get_column_letter(idx) for idx, key in enumerate(_MATRIX_ALL_COLUMN_KEYS, start=1)
+}
+
+
+class CellRole(Enum):
+    """Wall Street font color role for cell values and formulas."""
+
+    BODY_TEXT = COLOR_TITLE
+    INPUT_BLUE = COLOR_INPUT_BLUE
+    SAME_SHEET_FORMULA = COLOR_FORMULA_BLACK
+    CROSS_SHEET_FORMULA = COLOR_CROSS_SHEET_GREEN
+    HYPERLINK = COLOR_HYPERLINK_BLUE
+
+
+# ── Pure Boundary Normalizers & Value Helpers ────────────────────────────────
+
+
+def clean_optional_str(value: Any) -> str | None:
+    """Return stripped non-empty string or ``None`` (never empty string)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def optional_number(value: Any) -> int | float | None:
+    """Preserve numeric ``0``/``0.0`` while keeping ``None``/NaN/blank as ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return int(parsed) if parsed.is_integer() and "." not in text else parsed
+
+
+def optional_int(value: Any) -> int | None:
+    """Return integer when present and numeric, otherwise ``None``."""
+    num = optional_number(value)
+    return int(round(num)) if num is not None else None
+
+
+def normalize_cik(value: Any) -> str | None:
+    """Normalize a numeric or string SEC CIK to a 10-digit zero-padded string."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value).zfill(10) if 0 < value <= 9_999_999_999 else None
+    text = clean_optional_str(value)
+    if text is None:
+        return None
+    match = _PLAIN_CIK_RE.match(text)
+    if match is None:
+        return None
+    digits = match.group(1)
+    return digits.zfill(10) if int(digits) > 0 else None
+
+
+def extract_cik_from_url(url: Any) -> str | None:
+    """Extract a 10-digit zero-padded SEC CIK from an EDGAR ``/edgar/data/<cik>/`` URL."""
+    clean_url = clean_optional_str(url)
+    if clean_url is None:
+        return None
+    match = _EDGAR_CIK_RE.search(clean_url)
+    if match is None:
+        return None
+    digits = match.group(1)
+    return digits.zfill(10) if int(digits) > 0 else None
+
+
+def resolve_row_cik(
+    row: Mapping[str, Any],
+    *,
+    fallback_by_arc_id: Mapping[Any, str] | None = None,
+) -> str | None:
+    """Resolve 10-digit zero-padded CIK from explicit fields, EDGAR URLs, or arc lookup."""
+    for key in ("cik", "filing_cik", "company_cik"):
+        resolved = normalize_cik(row.get(key))
+        if resolved is not None:
+            return resolved
+    for url_key in ("primary_sec_url", "sec_url", "source_url"):
+        resolved = extract_cik_from_url(row.get(url_key))
+        if resolved is not None:
+            return resolved
+    if fallback_by_arc_id is not None:
+        arc_id = row.get("arc_id")
+        if arc_id in fallback_by_arc_id:
+            return fallback_by_arc_id[arc_id]
+    return None
+
+
+def parse_excel_date(value: Any) -> date | None:
+    """Parse ISO ``YYYY-MM-DD`` strings or date/datetime values into native Excel ``date``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = clean_optional_str(value)
+    if text is None or len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def format_sic_industry(row: Mapping[str, Any]) -> str | None:
+    """Canonical ``Industry (SIC)`` cell string shared across Matrix & Sector tabs."""
+    industry = humanize_label(row.get("sic_industry"))
+    if industry is not None:
+        return industry
+    sic_code = clean_optional_str(row.get("sic_code"))
+    if sic_code is not None:
+        return f"SIC {sic_code}"
+    return "Unclassified Industry" if bool(row) else None
+
+
+def format_clean_ticker(row: Mapping[str, Any]) -> str | None:
+    """Return a clean terminal-joinable ticker or ``None`` (NEVER literal ``"DELISTED"``)."""
+    for key in ("clean_ticker", "ticker"):
+        candidate = clean_optional_str(row.get(key))
+        if candidate is None:
+            continue
+        if candidate.upper() in _NON_TICKER_SENTINELS:
+            continue
+        return candidate.upper()
+    return None
+
+
+# Backward-compatible alias keeping the public name while guaranteeing clean tickers.
+format_ticker_display = format_clean_ticker
+
+
+def resolve_listing_status(row: Mapping[str, Any]) -> str | None:
+    """Return ``"Active"`` or ``"Delisted / Acquired"`` cleanly outside the Ticker cell."""
+    explicit = clean_optional_str(row.get("listing_status"))
+    if explicit is not None:
+        low = explicit.lower()
+        if "active" in low and "inactive" not in low:
+            return LISTING_ACTIVE_LABEL
+        if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged")):
+            return LISTING_DELISTED_LABEL
+        return humanize_label(explicit)
+
+    if row.get("is_defunct") is True:
+        return LISTING_DELISTED_LABEL
+
+    raw_ticker = clean_optional_str(row.get("ticker"))
+    if raw_ticker is not None and raw_ticker.upper() == DELISTED_TICKER_LABEL:
+        return LISTING_DELISTED_LABEL
+
+    if format_clean_ticker(row) is not None:
+        return LISTING_ACTIVE_LABEL
+
+    has_identity = bool(
+        clean_optional_str(row.get("company")) or resolve_row_cik(row) is not None
+    )
+    return LISTING_DELISTED_LABEL if has_identity else None
+
+
+def effective_period_basis(row: Mapping[str, Any]) -> str | None:
+    """Return ``period_basis`` ONLY when at least one KB financial metric is populated.
+
+    Prevents empty-metric rows from inflating ``=COUNTIF`` denominators in the
+    opt-in KB XBRL fiscal trajectory summary.
+    """
+    basis = clean_optional_str(row.get("period_basis"))
+    if basis is None:
+        return None
+    has_any_metric = any(optional_number(row.get(key)) is not None for key in _FINANCIAL_INPUT_KEYS)
+    return basis if has_any_metric else None
+
+
+def _escape_excel_string(text: str, *, max_len: int = 240) -> str:
+    compact = " ".join(text.splitlines()).strip()
+    clipped = compact[:max_len]
+    return clipped.replace('"', '""')
+
+
+def build_hyperlink_formula(
+    url: Any, label: Any, *, fallback_label: str = "SEC Filing"
+) -> str | None:
+    """Build Excel ``=HYPERLINK("url","label")`` when a URL is present."""
+    clean_url = clean_optional_str(url)
+    if clean_url is None:
+        return None
+    display = clean_optional_str(label) or fallback_label
+    safe_url = _escape_excel_string(clean_url, max_len=2000)
+    safe_label = _escape_excel_string(display, max_len=240)
+    return f'=HYPERLINK("{safe_url}","{safe_label}")'
+
+
+def primary_filing_display_label(row: Mapping[str, Any]) -> str | None:
+    """Human-readable label for Precedent Matrix Primary SEC Filing link."""
+    form = clean_optional_str(row.get("primary_filing_form"))
+    fdate = clean_optional_str(row.get("primary_filing_date"))
+    accession = clean_optional_str(row.get("primary_accession"))
+    if form and fdate:
+        return f"{form} ({fdate})"
+    return form or accession or fdate
+
+
+def wire_precedent_count(row: Mapping[str, Any]) -> int | None:
+    """Extract cohort precedent count across wire schema casing aliases."""
+    for key in ("precedent_count", "precedent_Count", "cohort_arc_count"):
+        val = optional_int(row.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def lookup_case_insensitive_count(
+    counts: Mapping[str, Any] | None,
+    aliases: Sequence[str],
+    *,
+    has_cohort_pool: bool,
+) -> int | None:
+    """Resolve full-cohort outcome or domain count across backend label aliases."""
+    if not counts:
+        return 0 if has_cohort_pool else None
+    lowered = {str(k).strip().lower(): optional_int(v) for k, v in counts.items()}
+    total = 0
+    matched = False
+    for alias in aliases:
+        candidate = lowered.get(alias.lower())
+        if candidate is not None:
+            total += candidate
+            matched = True
+    if matched:
+        return total
+    return 0 if has_cohort_pool else None
+
+
+# ── Normalized Immutable Payload Model ───────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class WorkbookPayload:
+    """Validated, normalized Precedent Matrix Workbook input contract."""
+
+    cohort_header: Mapping[str, Any]
+    anchor_context: Mapping[str, Any] | None
+    precedent_rows: tuple[Mapping[str, Any], ...]
+    filing_trail_rows: tuple[Mapping[str, Any], ...]
+    condition_rows: tuple[Mapping[str, Any], ...]
+    wire_rows: tuple[Mapping[str, Any], ...]
+    domain_counts: Mapping[str, Any]
+    arc_cik_map: Mapping[Any, str]
+    arc_filing_counts: Mapping[Any, int]
+
+    @property
+    def matrix_last_row(self) -> int:
+        """Last Precedent Matrix data row index (Row 5 minimum for formula ranges)."""
+        return max(5, 4 + len(self.precedent_rows))
+
+
+def _coerce_dict_list(raw: Any) -> tuple[Mapping[str, Any], ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    return tuple(item for item in raw if isinstance(item, Mapping))
+
+
+def _extract_condition_rows(
+    raw_payload: Mapping[str, Any],
+    matrix_block: Mapping[str, Any],
+    override_conditions: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None,
+) -> tuple[Mapping[str, Any], ...]:
+    if isinstance(override_conditions, Mapping):
+        return _coerce_dict_list(override_conditions.get("condition_rows"))
+    if override_conditions is not None:
+        return _coerce_dict_list(override_conditions)
+    nested = _coerce_dict_list(matrix_block.get("condition_rows"))
+    return nested or _coerce_dict_list(raw_payload.get("condition_rows"))
+
+
+def _build_arc_lookups(
+    raw_payload: Mapping[str, Any],
+    precedent_rows: Sequence[Mapping[str, Any]],
+    filing_trail_rows: Sequence[Mapping[str, Any]],
+) -> tuple[dict[Any, str], dict[Any, int]]:
+    """Build deterministic ``arc_id -> cik`` and ``arc_id -> sec_filing_count`` fallbacks."""
+    arc_cik_map: dict[Any, str] = {}
+    arc_filing_counts: dict[Any, int] = {}
+
+    trail_counter: Counter[Any] = Counter(
+        row.get("arc_id") for row in filing_trail_rows if row.get("arc_id") is not None
+    )
+    for arc_id, cnt in trail_counter.items():
+        if cnt > 0:
+            arc_filing_counts[arc_id] = cnt
+
+    for arc in _coerce_dict_list(raw_payload.get("arcs")):
+        arc_id = arc.get("arc_id")
+        if arc_id is None:
+            continue
+        cik = resolve_row_cik(arc)
+        if cik is not None:
+            arc_cik_map[arc_id] = cik
+        sit_count = optional_int(arc.get("sec_filing_count") or arc.get("situation_count"))
+        if sit_count is not None and sit_count > 0:
+            arc_filing_counts[arc_id] = sit_count
+
+    for row in precedent_rows:
+        arc_id = row.get("arc_id")
+        if arc_id is None:
+            continue
+        cik = resolve_row_cik(row)
+        if cik is not None:
+            arc_cik_map[arc_id] = cik
+        for count_key in ("sec_filing_count", "situation_count", "milestone_count"):
+            cnt = optional_int(row.get(count_key))
+            if cnt is not None and cnt > 0:
+                arc_filing_counts[arc_id] = cnt
+                break
+
+    for trail_row in filing_trail_rows:
+        arc_id = trail_row.get("arc_id")
+        if arc_id is None or arc_id in arc_cik_map:
+            continue
+        cik = resolve_row_cik(trail_row)
+        if cik is not None:
+            arc_cik_map[arc_id] = cik
+
+    return arc_cik_map, arc_filing_counts
+
+
+def _extract_domain_counts(
+    raw_payload: Mapping[str, Any],
+    cohort_header: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    header_domains = cohort_header.get("domain_counts")
+    if isinstance(header_domains, Mapping) and bool(header_domains):
+        return header_domains
+    base_rates = raw_payload.get("cohort_base_rates")
+    if isinstance(base_rates, Mapping):
+        base_domains = base_rates.get("domain_counts")
+        if isinstance(base_domains, Mapping) and bool(base_domains):
+            return base_domains
+    return {}
+
+
+def normalize_workbook_payload(
+    raw_payload: Mapping[str, Any],
+    *,
+    condition_rows: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+) -> WorkbookPayload:
+    """Validate input JSON contract and enforce the 'Absence is never zero' guardrail."""
+    if not isinstance(raw_payload, Mapping):
+        raise ValueError("Workbook payload must be a JSON object (dict).")
+
+    nested_export = raw_payload.get("matrix_export")
+    matrix_block: Mapping[str, Any] = (
+        nested_export if isinstance(nested_export, Mapping) else raw_payload
+    )
+
+    precedent_rows = _coerce_dict_list(matrix_block.get("precedent_rows"))
+    wire_rows = _coerce_dict_list(matrix_block.get("wire_rows")) or _coerce_dict_list(
+        raw_payload.get("wire_rows")
+    )
+
+    if not precedent_rows and not wire_rows:
+        raise ValueError(
+            "Refusing to build an empty Precedent Workbook: both precedent_rows and "
+            "wire_rows are empty (absence is never zero)."
+        )
+
+    raw_header = matrix_block.get("cohort_header")
+    fallback_summary = raw_payload.get("cohort_summary")
+    cohort_header: Mapping[str, Any] = (
+        raw_header
+        if isinstance(raw_header, Mapping)
+        else (fallback_summary if isinstance(fallback_summary, Mapping) else {})
+    )
+
+    raw_anchor = matrix_block.get("anchor_context")
+    if raw_anchor is None:
+        raw_anchor = raw_payload.get("anchor_context")
+    anchor_context = raw_anchor if isinstance(raw_anchor, Mapping) and bool(raw_anchor) else None
+
+    filing_trail_rows = _coerce_dict_list(
+        matrix_block.get("filing_trail_rows")
+    ) or _coerce_dict_list(raw_payload.get("filing_trail_rows"))
+
+    resolved_conditions = _extract_condition_rows(raw_payload, matrix_block, condition_rows)
+    domain_counts = _extract_domain_counts(raw_payload, cohort_header)
+    arc_cik_map, arc_filing_counts = _build_arc_lookups(
+        raw_payload, precedent_rows, filing_trail_rows
+    )
+
+    return WorkbookPayload(
+        cohort_header=cohort_header,
+        anchor_context=anchor_context,
+        precedent_rows=precedent_rows,
+        filing_trail_rows=filing_trail_rows,
+        condition_rows=resolved_conditions,
+        wire_rows=wire_rows,
+        domain_counts=domain_counts,
+        arc_cik_map=arc_cik_map,
+        arc_filing_counts=arc_filing_counts,
+    )
+
+
+# ── Institutional Worksheet Theme & Declarative Column Strategies ────────────
+
+
+class InstitutionalTheme:
+    """Centralized openpyxl style factory enforcing the Wall Street styling contract."""
+
+    def __init__(self) -> None:
+        thin_subtle = Side(style="thin", color=COLOR_BORDER_SUBTLE)
+        summary_top = Side(style="thin", color=COLOR_BORDER_SUMMARY)
+        summary_bottom = Side(style="double", color=COLOR_BORDER_SUMMARY)
+        header_side = Side(style="thin", color=COLOR_NAVY_HEADER_BG)
+
+        self.cell_border = Border(
+            left=thin_subtle,
+            right=thin_subtle,
+            top=thin_subtle,
+            bottom=thin_subtle,
+        )
+        self.summary_border = Border(
+            left=thin_subtle,
+            right=thin_subtle,
+            top=summary_top,
+            bottom=summary_bottom,
+        )
+        self.header_border = Border(
+            left=header_side,
+            right=header_side,
+            top=header_side,
+            bottom=header_side,
+        )
+
+        self.title_font = Font(name=FONT_FAMILY, size=15, bold=True, color=COLOR_TITLE)
+        self.subtitle_font = Font(name=FONT_FAMILY, size=10, italic=True, color=COLOR_SUBTITLE)
+        self.header_font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_HEADER_TEXT)
+        self.banner_font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_NAVY_HEADER_BG)
+
+        self.header_fill = PatternFill(
+            fill_type="solid",
+            start_color=COLOR_NAVY_HEADER_BG,
+            end_color=COLOR_NAVY_HEADER_BG,
+        )
+        self.banner_fill = PatternFill(
+            fill_type="solid",
+            start_color=COLOR_SUBSECTION_BG,
+            end_color=COLOR_SUBSECTION_BG,
+        )
+        self._zebra_fills: dict[bool, PatternFill] = {
+            False: PatternFill(
+                fill_type="solid",
+                start_color=COLOR_WHITE_BG,
+                end_color=COLOR_WHITE_BG,
+            ),
+            True: PatternFill(
+                fill_type="solid",
+                start_color=COLOR_ZEBRA_BG,
+                end_color=COLOR_ZEBRA_BG,
+            ),
+        }
+        self._font_cache: dict[tuple[int, str, bool, bool], Font] = {}
+        self._fill_cache: dict[str, PatternFill] = {}
+        self._align_cache: dict[tuple[str, str, bool], Alignment] = {}
+
+    def font(
+        self,
+        *,
+        size: int = 10,
+        color: str = COLOR_TITLE,
+        bold: bool = False,
+        underline: bool = False,
+    ) -> Font:
+        key = (size, color, bold, underline)
+        underline_styles: dict[bool, str | None] = {False: None, True: "single"}
+        return self._font_cache.setdefault(
+            key,
+            Font(
+                name=FONT_FAMILY,
+                size=size,
+                bold=bold,
+                color=color,
+                underline=underline_styles[underline],
+            ),
+        )
+
+    def solid_fill(self, hex_color: str) -> PatternFill:
+        return self._fill_cache.setdefault(
+            hex_color,
+            PatternFill(fill_type="solid", start_color=hex_color, end_color=hex_color),
+        )
+
+    def row_fill(self, is_zebra: bool) -> PatternFill:
+        return self._zebra_fills[is_zebra]
+
+    def alignment(
+        self,
+        horizontal: str = "left",
+        *,
+        vertical: str = "center",
+        wrap_text: bool = True,
+    ) -> Alignment:
+        key = (horizontal, vertical, wrap_text)
+        return self._align_cache.setdefault(
+            key,
+            Alignment(horizontal=horizontal, vertical=vertical, wrap_text=wrap_text),
+        )
+
+
+@dataclass(frozen=True)
+class RenderedCell:
+    """Value and presentation metadata produced by a column strategy."""
+
+    value: Any
+    role: CellRole = CellRole.BODY_TEXT
+    number_format: str | None = None
+    badge: BadgePalette | None = None
+    bold: bool = False
+    underline: bool = False
+    display_hint: str | None = None
+
+
+class ColumnStrategy(ABC):
+    """Polymorphic table column renderer eliminating per-column branching."""
+
+    def __init__(
+        self,
+        header: str,
+        *,
+        min_width: int = 11,
+        max_width: int = 36,
+        horizontal: str = "left",
+        wrap_text: bool = True,
+    ) -> None:
+        self.header = header
+        self.min_width = min_width
+        self.max_width = max_width
+        self.horizontal = horizontal
+        self.wrap_text = wrap_text
+
+    @abstractmethod
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        """Produce value and styling metadata for a single worksheet cell."""
+
+
+class TextColumn(ColumnStrategy):
+    """Plain-text, code-formatted (``@``), or humanized categorical column."""
+
+    def __init__(
+        self,
+        header: str,
+        extractor: Callable[[Mapping[str, Any]], str | None],
+        *,
+        min_width: int = 11,
+        max_width: int = 38,
+        horizontal: str = "left",
+        wrap_text: bool = True,
+        bold: bool = False,
+        number_format: str | None = None,
+    ) -> None:
+        super().__init__(
+            header,
+            min_width=min_width,
+            max_width=max_width,
+            horizontal=horizontal,
+            wrap_text=wrap_text,
+        )
+        self._extractor = extractor
+        self._bold = bold
+        self._number_format = number_format
+
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        val = self._extractor(row)
+        return RenderedCell(
+            value=val,
+            role=CellRole.BODY_TEXT,
+            number_format=self._number_format,
+            bold=self._bold,
+        )
+
+
+class TickerColumn(ColumnStrategy):
+    """Terminal-safe Ticker column: bold clean symbol or blank ``None`` (never ``DELISTED``)."""
+
+    def __init__(
+        self,
+        header: str = "Ticker",
+        *,
+        min_width: int = 10,
+        max_width: int = 12,
+    ) -> None:
+        super().__init__(
+            header,
+            min_width=min_width,
+            max_width=max_width,
+            horizontal="center",
+            wrap_text=False,
+        )
+
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        val = format_clean_ticker(row)
+        return RenderedCell(
+            value=val,
+            role=CellRole.BODY_TEXT,
+            number_format=FMT_TEXT,
+            bold=val is not None,
+        )
+
+
+class DateColumn(ColumnStrategy):
+    """Native Excel date column (``YYYY-MM-DD``) ready for ``=BDH`` / ``=FDS`` references."""
+
+    def __init__(
+        self,
+        header: str,
+        extractor: Callable[[Mapping[str, Any]], date | None],
+        *,
+        min_width: int = 14,
+        max_width: int = 16,
+    ) -> None:
+        super().__init__(
+            header,
+            min_width=min_width,
+            max_width=max_width,
+            horizontal="center",
+            wrap_text=False,
+        )
+        self._extractor = extractor
+        self._number_format = FMT_ISO_DATE
+
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        val = self._extractor(row)
+        return RenderedCell(
+            value=val,
+            role=CellRole.BODY_TEXT,
+            number_format=FMT_ISO_DATE,
+            display_hint="2026-12-31",
+        )
+
+
+class BadgeColumn(ColumnStrategy):
+    """Semantic status pill column backed by a palette lookup table."""
+
+    def __init__(
+        self,
+        header: str,
+        extractor: Callable[[Mapping[str, Any]], str | None],
+        badges: Mapping[str, BadgePalette],
+        *,
+        min_width: int = 15,
+        max_width: int = 24,
+        horizontal: str = "center",
+    ) -> None:
+        super().__init__(
+            header,
+            min_width=min_width,
+            max_width=max_width,
+            horizontal=horizontal,
+            wrap_text=True,
+        )
+        self._extractor = extractor
+        self._badges = {k.lower(): v for k, v in badges.items()}
+
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        label = self._extractor(row)
+        badge = self._badges.get((label or "").lower())
+        return RenderedCell(value=label, role=CellRole.BODY_TEXT, badge=badge)
+
+
+class NumericInputColumn(ColumnStrategy):
+    """Hardcoded numeric input column styled in Wall Street Blue (#0000FF)."""
+
+    def __init__(
+        self,
+        header: str,
+        extractor: Callable[[Mapping[str, Any]], int | float | None],
+        number_format: str,
+        *,
+        min_width: int = 13,
+        max_width: int = 18,
+        display_hint: str = "123,456.0M",
+    ) -> None:
+        super().__init__(
+            header,
+            min_width=min_width,
+            max_width=max_width,
+            horizontal="right",
+            wrap_text=False,
+        )
+        self._extractor = extractor
+        self._number_format = number_format
+        self._display_hint = display_hint
+
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        val = self._extractor(row)
+        return RenderedCell(
+            value=val,
+            role=CellRole.INPUT_BLUE,
+            number_format=self._number_format,
+            display_hint=self._display_hint,
+        )
+
+
+class FormulaColumn(ColumnStrategy):
+    """Live Excel formula column styled in Black (same-sheet) or Green (cross-sheet)."""
+
+    def __init__(
+        self,
+        header: str,
+        formula_fn: Callable[[Mapping[str, Any], int], str | None],
+        *,
+        role: CellRole,
+        number_format: str,
+        min_width: int = 15,
+        max_width: int = 22,
+    ) -> None:
+        super().__init__(
+            header,
+            min_width=min_width,
+            max_width=max_width,
+            horizontal="right",
+            wrap_text=False,
+        )
+        self._formula_fn = formula_fn
+        self._role = role
+        self._number_format = number_format
+
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        formula = self._formula_fn(row, excel_row)
+        return RenderedCell(
+            value=formula,
+            role=self._role,
+            number_format=self._number_format,
+            display_hint="+1,250 bps",
+        )
+
+
+class HyperlinkColumn(ColumnStrategy):
+    """Clickable ``=HYPERLINK(url, label)`` column styled in underlined #0B5394."""
+
+    _BUILDERS: dict[bool, Callable[[str | None, str | None], RenderedCell]] = {
+        True: lambda formula, display: RenderedCell(
+            value=formula,
+            role=CellRole.HYPERLINK,
+            underline=True,
+            display_hint=display or "SEC Filing",
+        ),
+        False: lambda _formula, display: RenderedCell(
+            value=display,
+            role=CellRole.BODY_TEXT,
+            underline=False,
+            display_hint=display,
+        ),
+    }
+
+    def __init__(
+        self,
+        header: str,
+        url_extractor: Callable[[Mapping[str, Any]], str | None],
+        label_extractor: Callable[[Mapping[str, Any]], str | None],
+        *,
+        fallback_label: str = "SEC Filing",
+        min_width: int = 18,
+        max_width: int = 28,
+    ) -> None:
+        super().__init__(
+            header,
+            min_width=min_width,
+            max_width=max_width,
+            horizontal="center",
+            wrap_text=False,
+        )
+        self._url_extractor = url_extractor
+        self._label_extractor = label_extractor
+        self._fallback_label = fallback_label
+
+    def evaluate(self, row: Mapping[str, Any], excel_row: int) -> RenderedCell:
+        url = self._url_extractor(row)
+        label = self._label_extractor(row)
+        formula = build_hyperlink_formula(url, label, fallback_label=self._fallback_label)
+        builder = self._BUILDERS[formula is not None]
+        return builder(formula, label)
+
+
+# ── Worksheet Layout Primitives ──────────────────────────────────────────────
+
+
+def configure_institutional_sheet(ws: Worksheet, *, freeze_cell: str | None = None) -> None:
+    """Enforce hidden gridlines, landscape print fit, and freeze panes."""
+    ws.views.sheetView[0].showGridLines = False
+    ws.sheet_view.showGridLines = False
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_LETTER
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.freeze_panes = freeze_cell
+
+
+def estimate_wrapped_line_count(
+    text: str | None,
+    col_width: float,
+    *,
+    bold: bool = False,
+) -> int:
+    """Conservatively count Excel wrapped lines using word-boundary wrapping."""
+    if not text:
+        return 1
+    scale = 0.80 if bold else 0.86
+    effective_width = max(10, int((col_width - 2.5) * scale))
+    total_lines = 0
+    for paragraph in str(text).splitlines():
+        stripped = paragraph.strip()
+        if not stripped:
+            total_lines += 1
+            continue
+        wrapped = textwrap.wrap(
+            stripped,
+            width=effective_width,
+            break_long_words=True,
+            break_on_hyphens=True,
+        )
+        total_lines += max(1, len(wrapped))
+    return max(1, total_lines)
+
+
+def estimate_wrapped_row_height(
+    line_count: int,
+    *,
+    font_size: int = 10,
+    min_height: float = 22.0,
+    max_height: float = 390.0,
+) -> float:
+    """Convert wrapped line count into Excel row height (pt) under Excel's 409 pt cap."""
+    line_pt = 14.0 if font_size <= 9 else 15.5
+    return max(min_height, min(max_height, line_count * line_pt + 10.0))
+
+
+def _settled_column_width(ws: Worksheet, col_idx: int, *, fallback: float = 16.0) -> float:
+    raw = ws.column_dimensions[get_column_letter(col_idx)].width
+    return float(raw) if raw is not None and raw > 0 else fallback
+
+
+def update_banner_subtitle_height(ws: Worksheet, subtitle: str, span_cols: int) -> None:
+    """Size Row 2 merged subtitle height from settled widths across ``span_cols``."""
+    total_width = sum(
+        _settled_column_width(ws, col_idx, fallback=16.0)
+        for col_idx in range(1, max(1, span_cols) + 1)
+    )
+    lines = estimate_wrapped_line_count(subtitle, total_width, bold=False)
+    ws.row_dimensions[2].height = estimate_wrapped_row_height(
+        lines,
+        font_size=10,
+        min_height=19.0,
+        max_height=120.0,
+    )
+
+
+def update_header_row_height(
+    ws: Worksheet,
+    row: int,
+    headers: Sequence[str],
+    widths: Sequence[float] | None = None,
+) -> None:
+    """Dynamically size a Navy header row when any column header wraps."""
+    resolved_widths = (
+        list(widths)
+        if widths is not None
+        else [_settled_column_width(ws, idx, fallback=16.0) for idx in range(1, len(headers) + 1)]
+    )
+    max_lines = max(
+        (
+            estimate_wrapped_line_count(header, col_w, bold=True)
+            for header, col_w in zip(headers, resolved_widths, strict=True)
+        ),
+        default=1,
+    )
+    ws.row_dimensions[row].height = estimate_wrapped_row_height(
+        max_lines,
+        font_size=10,
+        min_height=26.0,
+        max_height=72.0,
+    )
+
+
+def size_wrapped_rows(
+    ws: Worksheet,
+    row_text_specs: Sequence[tuple[int, Sequence[tuple[int, str | None, bool]]]],
+    *,
+    font_size: int = 10,
+    min_height: float = 22.0,
+) -> None:
+    """Size manually rendered card/summary rows from settled worksheet column widths."""
+    for row_idx, cell_specs in row_text_specs:
+        max_lines = 1
+        for col_idx, text, is_bold in cell_specs:
+            if not text:
+                continue
+            col_w = _settled_column_width(ws, col_idx, fallback=16.0)
+            max_lines = max(max_lines, estimate_wrapped_line_count(text, col_w, bold=is_bold))
+        ws.row_dimensions[row_idx].height = estimate_wrapped_row_height(
+            max_lines,
+            font_size=font_size,
+            min_height=min_height,
+        )
+
+
+def write_sheet_banner(
+    ws: Worksheet,
+    theme: InstitutionalTheme,
+    *,
+    title: str,
+    subtitle: str,
+    span_cols: int,
+) -> None:
+    """Render Row 1 institutional title and Row 2 italic subtitle."""
+    end_col = get_column_letter(max(1, span_cols))
+    ws.merge_cells(f"A1:{end_col}1")
+    ws.merge_cells(f"A2:{end_col}2")
+
+    title_cell = ws.cell(row=1, column=1, value=title)
+    title_cell.font = theme.title_font
+    title_cell.alignment = theme.alignment("left", vertical="center", wrap_text=False)
+    ws.row_dimensions[1].height = 26
+
+    sub_cell = ws.cell(row=2, column=1, value=subtitle)
+    sub_cell.font = theme.subtitle_font
+    sub_cell.alignment = theme.alignment("left", vertical="center", wrap_text=True)
+    update_banner_subtitle_height(ws, subtitle, span_cols)
+    ws.row_dimensions[3].height = 8
+
+
+def write_subsection_banner(
+    ws: Worksheet,
+    theme: InstitutionalTheme,
+    *,
+    row: int,
+    text: str,
+    span_cols: int,
+) -> None:
+    """Render a subtle #F2F4F8 institutional sub-section banner across ``span_cols``."""
+    end_col = get_column_letter(max(1, span_cols))
+    ws.merge_cells(f"A{row}:{end_col}{row}")
+    for col_idx in range(1, span_cols + 1):
+        cell = ws.cell(row=row, column=col_idx)
+        cell.fill = theme.banner_fill
+        cell.border = theme.cell_border
+    anchor = ws.cell(row=row, column=1, value=text)
+    anchor.font = theme.banner_font
+    anchor.alignment = theme.alignment("left", vertical="center", wrap_text=False)
+    ws.row_dimensions[row].height = 22
+
+
+def write_navy_headers(
+    ws: Worksheet,
+    theme: InstitutionalTheme,
+    *,
+    row: int,
+    headers: Sequence[tuple[str, str]],
+) -> None:
+    """Render #1F3864 Navy table column headers."""
+    for col_idx, (header_text, horizontal) in enumerate(headers, start=1):
+        cell = ws.cell(row=row, column=col_idx, value=header_text)
+        cell.font = theme.header_font
+        cell.fill = theme.header_fill
+        cell.border = theme.header_border
+        cell.alignment = theme.alignment(horizontal, vertical="center", wrap_text=True)
+    ws.row_dimensions[row].height = 26
+
+
+def apply_rendered_cell(
+    ws: Worksheet,
+    theme: InstitutionalTheme,
+    *,
+    row: int,
+    col: int,
+    rendered: RenderedCell,
+    font_size: int = 10,
+    horizontal: str = "left",
+    wrap_text: bool = True,
+    is_zebra: bool = False,
+    is_summary: bool = False,
+) -> None:
+    """Write ``rendered.value`` (keeping ``None`` as ``None``) with full formatting."""
+    cell = ws.cell(row=row, column=col, value=rendered.value)
+    badge = rendered.badge
+    font_color = badge.font_hex if badge is not None else rendered.role.value
+    bold = badge.bold if badge is not None else rendered.bold
+    fill = theme.solid_fill(badge.fill_hex) if badge is not None else theme.row_fill(is_zebra)
+
+    cell.font = theme.font(
+        size=font_size,
+        color=font_color,
+        bold=bold,
+        underline=rendered.underline,
+    )
+    cell.fill = fill
+    cell.border = theme.summary_border if is_summary else theme.cell_border
+    cell.alignment = theme.alignment(
+        horizontal,
+        vertical="top" if wrap_text else "center",
+        wrap_text=wrap_text,
+    )
+    if rendered.number_format is not None:
+        cell.number_format = rendered.number_format
+
+
+def render_strategy_table(
+    ws: Worksheet,
+    theme: InstitutionalTheme,
+    *,
+    header_row: int,
+    columns: Sequence[ColumnStrategy],
+    rows: Sequence[Mapping[str, Any]],
+    font_size: int = 10,
+    enable_autofilter: bool = True,
+) -> int:
+    """Render a full table using two-pass declarative ``ColumnStrategy`` layout.
+
+    Pass 1 evaluates all cells and settles final column widths across headers and rows.
+    Pass 2 applies final column widths, writes cells, and computes accurate word-wrapped
+    row heights using the settled widths so multi-sentence prose is never clipped.
+    """
+    width_tracker = [
+        float(max(col.min_width, min(col.max_width, len(col.header) + 4))) for col in columns
+    ]
+
+    effective_rows: Sequence[Mapping[str, Any]] = rows or ({},)
+    has_real_rows = bool(rows)
+    start_data_row = header_row + 1
+
+    # Pass 1: Evaluate cells and settle final column widths
+    evaluated_rows: list[tuple[int, bool, list[RenderedCell]]] = []
+    for offset, record in enumerate(effective_rows):
+        excel_row = start_data_row + offset
+        is_zebra = (offset % 2) == 1
+        row_cells: list[RenderedCell] = []
+        for col_zero, col_spec in enumerate(columns):
+            rendered = (
+                col_spec.evaluate(record, excel_row)
+                if has_real_rows
+                else _blank_placeholder_cell(col_spec)
+            )
+            row_cells.append(rendered)
+            sample = _display_sample_text(rendered)
+            desired_width = min(col_spec.max_width, max(col_spec.min_width, len(sample) + 3))
+            width_tracker[col_zero] = max(width_tracker[col_zero], float(desired_width))
+        evaluated_rows.append((excel_row, is_zebra, row_cells))
+
+    # Pass 2: Apply final column widths, write headers & cells, size row heights accurately
+    for col_zero, width in enumerate(width_tracker):
+        ws.column_dimensions[get_column_letter(col_zero + 1)].width = width
+
+    write_navy_headers(
+        ws,
+        theme,
+        row=header_row,
+        headers=[(col.header, col.horizontal) for col in columns],
+    )
+    update_header_row_height(
+        ws,
+        header_row,
+        [col.header for col in columns],
+        widths=width_tracker,
+    )
+
+    for excel_row, is_zebra, row_cells in evaluated_rows:
+        max_wrapped_lines = 1
+        for col_zero, (col_spec, rendered) in enumerate(zip(columns, row_cells, strict=True)):
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=excel_row,
+                col=col_zero + 1,
+                rendered=rendered,
+                font_size=font_size,
+                horizontal=col_spec.horizontal,
+                wrap_text=col_spec.wrap_text,
+                is_zebra=is_zebra,
+            )
+            sample = _display_sample_text(rendered)
+            if col_spec.wrap_text and sample:
+                is_bold = rendered.badge.bold if rendered.badge is not None else rendered.bold
+                est_lines = estimate_wrapped_line_count(
+                    sample,
+                    width_tracker[col_zero],
+                    bold=is_bold,
+                )
+                max_wrapped_lines = max(max_wrapped_lines, est_lines)
+
+        ws.row_dimensions[excel_row].height = estimate_wrapped_row_height(
+            max_wrapped_lines,
+            font_size=font_size,
+        )
+
+    last_row = start_data_row + len(effective_rows) - 1
+    if enable_autofilter:
+        end_letter = get_column_letter(len(columns))
+        ws.auto_filter.ref = f"A{header_row}:{end_letter}{last_row}"
+
+    return last_row
+
+
+def _blank_placeholder_cell(col_spec: ColumnStrategy) -> RenderedCell:
+    """Blank ('Absence is never zero') cell preserving column number mask."""
+    number_format = getattr(col_spec, "_number_format", None)
+    return RenderedCell(value=None, role=CellRole.BODY_TEXT, number_format=number_format)
+
+
+def _display_sample_text(rendered: RenderedCell) -> str:
+    if rendered.display_hint is not None:
+        return rendered.display_hint
+    if rendered.value is None or isinstance(rendered.value, ArrayFormula):
+        return ""
+    raw = str(rendered.value)
+    return "" if raw.startswith("=") else raw
+
+
+def _build_mean_trajectory_formula(
+    _cell_ref: str,
+    matrix_col: str,
+    last_matrix_row: int,
+    basis_token: str,
+) -> str:
+    """Build an unpooled cross-sheet ``AVERAGEIFS`` formula for a fiscal basis."""
+    basis_col = MATRIX_COLS["period_basis"]
+    return (
+        f"=IFERROR(AVERAGEIFS('Precedent Matrix'!{matrix_col}$5:{matrix_col}${last_matrix_row}, "
+        f'\'Precedent Matrix\'!${basis_col}$5:${basis_col}${last_matrix_row}, "{basis_token}"), "")'
+    )
+
+
+def _build_median_trajectory_formula(
+    cell_ref: str,
+    matrix_col: str,
+    last_matrix_row: int,
+    basis_token: str,
+) -> ArrayFormula:
+    """Build an Excel CSE-safe ``ArrayFormula`` for conditional unpooled ``MEDIAN``.
+
+    Emits OOXML ``t="array"`` with ``ref=cell_ref`` so Excel evaluates the nested
+    ``IF(basis, IF(ISNUMBER(metric), metric))`` array cleanly without implicit
+    intersection ``#VALUE!`` errors, ignores blank/missing cells (preventing blank
+    coercion to ``0``), and preserves genuine measured zeros.
+    """
+    basis_col = MATRIX_COLS["period_basis"]
+    basis_range = f"'Precedent Matrix'!${basis_col}$5:${basis_col}${last_matrix_row}"
+    metric_range = f"'Precedent Matrix'!{matrix_col}$5:{matrix_col}${last_matrix_row}"
+    formula_text = (
+        f'=IFERROR(MEDIAN(IF({basis_range}="{basis_token}", '
+        f'IF(ISNUMBER({metric_range}), {metric_range}))), "")'
+    )
+    return ArrayFormula(ref=cell_ref, text=formula_text)
+
+
+# ── Polymorphic Sheet Hierarchy ──────────────────────────────────────────────
+
+
+class WorkbookSheet(ABC):
+    """Abstract base worksheet renderer in the Precedent Workbook."""
+
+    sheet_title: str
+
+    @abstractmethod
+    def render(
+        self,
+        wb: Workbook,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        include_financials: bool = False,
+    ) -> Worksheet:
+        """Create and populate this worksheet on ``wb``."""
+
+
+class ContextSheetStrategy(WorkbookSheet, ABC):
+    """Polymorphic Strategy for the 4th mode-dependent context worksheet."""
+
+    mode: str
+    sheet_position: int
+
+    @abstractmethod
+    def matches(self, payload: WorkbookPayload) -> bool:
+        """Return ``True`` when this context strategy governs ``payload``."""
+
+
+# ── Universal Spine Sheet 1: Cohort Summary ─────────────────────────────────
+
+
+def _extract_concluded_cases(header: Mapping[str, Any]) -> int | None:
+    """Read concluded outcome count with backward compatibility for legacy terminal_arcs."""
+    concluded = optional_int(header.get("concluded_outcomes"))
+    if concluded is not None:
+        return concluded
+    return optional_int(header.get("terminal_arcs"))
+
+
+class CohortSummarySheet(WorkbookSheet):
+    """100%-populated structural cohort summary (+ optional opt-in KB XBRL block)."""
+
+    sheet_title = "Cohort Summary"
+
+    _STRUCTURAL_COLUMN_WIDTHS: tuple[int, ...] = (42, 16, 18, 58)
+    _FINANCIAL_EXTRA_WIDTHS: tuple[int, ...] = (18, 18, 19, 18, 18, 19)
+
+    _TRAJECTORY_METRICS: tuple[tuple[str, str, str], ...] = (
+        ("Pre Rev ($M)", MATRIX_COLS["pre_rev"], FMT_CURRENCY_M),
+        ("Post Rev ($M)", MATRIX_COLS["post_rev"], FMT_CURRENCY_M),
+        ("Pre Op Margin", MATRIX_COLS["pre_op_margin"], FMT_PERCENT),
+        ("Post Op Margin", MATRIX_COLS["post_op_margin"], FMT_PERCENT),
+        ("Op Margin Delta", MATRIX_COLS["op_margin_delta"], FMT_BPS_DELTA),
+        ("Pre FCF Margin", MATRIX_COLS["pre_fcf_margin"], FMT_PERCENT),
+        ("Post FCF Margin", MATRIX_COLS["post_fcf_margin"], FMT_PERCENT),
+        ("FCF Margin Delta", MATRIX_COLS["fcf_margin_delta"], FMT_BPS_DELTA),
+    )
+
+    _TRAJECTORY_ROWS: tuple[
+        tuple[str, str, Callable[[str, str, int, str], Any]],
+        ...,
+    ] = (
+        ("Annual Basis (FY) — Mean", "FY", _build_mean_trajectory_formula),
+        ("Annual Basis (FY) — Median", "FY", _build_median_trajectory_formula),
+        ("Standalone Quarterly Basis (Q) — Mean", "Standalone Q", _build_mean_trajectory_formula),
+        (
+            "Standalone Quarterly Basis (Q) — Median",
+            "Standalone Q",
+            _build_median_trajectory_formula,
+        ),
+    )
+
+    def render(
+        self,
+        wb: Workbook,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        include_financials: bool = False,
+    ) -> Worksheet:
+        ws = wb.create_sheet(title=self.sheet_title)
+        configure_institutional_sheet(ws, freeze_cell=None)
+
+        header = payload.cohort_header
+        title = (
+            humanize_label(header.get("title"))
+            or "Historical SEC Precedent Cohort — Structural Summary"
+        )
+        default_subtitle = (
+            "Full matching SEC precedent cohort paired with live Loaded Matrix formulas "
+            "(Outcome, Listing Status, Domain, and opt-in unpooled FY vs. Q KB XBRL context)"
+            if include_financials
+            else "Full matching SEC precedent cohort paired with live Loaded Matrix formulas "
+            "(Outcome, Active vs. Delisted Coverage, and Direct Peer vs. Outside-Industry Mix)"
+        )
+        subtitle = humanize_label(header.get("subtitle")) or default_subtitle
+
+        span_cols = 10 if include_financials else 4
+        self._apply_column_widths(ws, include_financials=include_financials)
+        write_sheet_banner(ws, theme, title=title, subtitle=subtitle, span_cols=span_cols)
+
+        self._render_pool_denominator_block(ws, payload, theme)
+        self._render_loaded_outcome_block(ws, payload, theme)
+        self._render_listing_status_block(ws, payload, theme, start_row=20)
+        self._render_domain_mix_block(ws, payload, theme, start_row=26)
+
+        if include_financials:
+            ws.row_dimensions[31].height = 10
+            self._render_unpooled_trajectory_block(ws, payload, theme, start_row=32)
+
+        return ws
+
+    def _render_pool_denominator_block(
+        self,
+        ws: Worksheet,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+    ) -> None:
+        header = payload.cohort_header
+        ongoing = header.get("ongoing_breakdown")
+        ongoing_map: Mapping[str, Any] = ongoing if isinstance(ongoing, Mapping) else {}
+
+        total_cases = optional_int(header.get("total_matching_arcs"))
+        concluded_cases = _extract_concluded_cases(header)
+        active_ongoing = optional_int(
+            ongoing_map.get("active_recent_lt_365d", ongoing_map.get("active_ongoing"))
+        )
+        dormant_ongoing = optional_int(
+            ongoing_map.get("stale_dormant_gt_365d", ongoing_map.get("dormant_ongoing"))
+        )
+
+        write_subsection_banner(
+            ws,
+            theme,
+            row=4,
+            text="Matching Historical SEC Precedent Cohort (Full Cohort Outcome Mix)",
+            span_cols=4,
+        )
+        write_navy_headers(
+            ws,
+            theme,
+            row=5,
+            headers=(
+                ("Cohort Outcome Group", "left"),
+                ("Full Cohort Cases", "right"),
+                ("Share of Cohort", "right"),
+                ("Scope & Definition", "left"),
+            ),
+        )
+
+        pool_rows: tuple[tuple[str, int | None, str, str], ...] = (
+            (
+                "Total Historical SEC Cases",
+                total_cases,
+                '=IF(ISNUMBER(B6),1,"")',
+                "All confirmed historical SEC precedent cases matching the query criteria",
+            ),
+            (
+                "Concluded Cases",
+                concluded_cases,
+                '=IF(AND(ISNUMBER(B7),$B$6>0),B7/$B$6,"")',
+                "Concluded SEC outcomes (Expanded, Pivoted, Failed, Abandoned, Merged)",
+            ),
+            (
+                "Active Ongoing (<365d)",
+                active_ongoing,
+                '=IF(AND(ISNUMBER(B8),$B$6>0),B8/$B$6,"")',
+                "Ongoing cases with material SEC disclosure activity within 365 days",
+            ),
+            (
+                "Dormant Ongoing (>365d)",
+                dormant_ongoing,
+                '=IF(AND(ISNUMBER(B9),$B$6>0),B9/$B$6,"")',
+                "Ongoing cases without subsequent SEC update for more than 365 days",
+            ),
+        )
+
+        for idx, (label, count_val, share_formula, note) in enumerate(pool_rows):
+            r = 6 + idx
+            zebra = (idx % 2) == 1
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=1,
+                rendered=RenderedCell(value=label, bold=(idx == 0)),
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=2,
+                rendered=RenderedCell(
+                    value=count_val,
+                    role=CellRole.INPUT_BLUE,
+                    number_format=FMT_INT,
+                    bold=(idx == 0),
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=3,
+                rendered=RenderedCell(
+                    value=share_formula,
+                    role=CellRole.SAME_SHEET_FORMULA,
+                    number_format=FMT_PERCENT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=4,
+                rendered=RenderedCell(value=note),
+                is_zebra=zebra,
+            )
+            pool_lines = max(
+                estimate_wrapped_line_count(
+                    label, self._STRUCTURAL_COLUMN_WIDTHS[0], bold=(idx == 0)
+                ),
+                estimate_wrapped_line_count(note, self._STRUCTURAL_COLUMN_WIDTHS[3], bold=False),
+            )
+            ws.row_dimensions[r].height = estimate_wrapped_row_height(
+                pool_lines,
+                font_size=10,
+                min_height=22.0,
+            )
+
+        ws.row_dimensions[10].height = 10
+
+    def _render_loaded_outcome_block(
+        self,
+        ws: Worksheet,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+    ) -> None:
+        last = payload.matrix_last_row
+        header = payload.cohort_header
+        raw_counts = header.get("resolution_counts")
+        counts_map = raw_counts if isinstance(raw_counts, Mapping) else None
+        has_pool = optional_int(header.get("total_matching_arcs")) is not None or bool(counts_map)
+
+        write_navy_headers(
+            ws,
+            theme,
+            row=11,
+            headers=(
+                ("Loaded Matrix Outcome", "left"),
+                ("Loaded Cases", "right"),
+                ("Loaded Matrix Share", "right"),
+                ("Full Cohort Cases", "right"),
+            ),
+        )
+
+        total_row = 18
+        outcome_col = MATRIX_COLS["outcome"]
+        for idx, (outcome_label, aliases) in enumerate(OUTCOME_CANONICAL_ROWS):
+            r = 12 + idx
+            zebra = (idx % 2) == 1
+            count_formula = (
+                f"=COUNTIF('Precedent Matrix'!${outcome_col}$5:${outcome_col}${last}, "
+                f'"{outcome_label}")'
+            )
+            share_formula = f'=IFERROR(B{r}/$B${total_row},"")'
+            cohort_count = lookup_case_insensitive_count(
+                counts_map,
+                aliases,
+                has_cohort_pool=has_pool,
+            )
+
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=1,
+                rendered=RenderedCell(
+                    value=outcome_label,
+                    badge=OUTCOME_BADGES.get(outcome_label),
+                ),
+                horizontal="left",
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=2,
+                rendered=RenderedCell(
+                    value=count_formula,
+                    role=CellRole.CROSS_SHEET_FORMULA,
+                    number_format=FMT_INT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=3,
+                rendered=RenderedCell(
+                    value=share_formula,
+                    role=CellRole.SAME_SHEET_FORMULA,
+                    number_format=FMT_PERCENT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=4,
+                rendered=RenderedCell(
+                    value=cohort_count,
+                    role=CellRole.INPUT_BLUE,
+                    number_format=FMT_INT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            ws.row_dimensions[r].height = 20
+
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=1,
+            rendered=RenderedCell(value="Total Loaded Precedents", bold=True),
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=2,
+            rendered=RenderedCell(
+                value="=SUM(B12:B17)",
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_INT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=3,
+            rendered=RenderedCell(
+                value='=IF($B$18>0,SUM(C12:C17),"")',
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_PERCENT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=4,
+            rendered=RenderedCell(
+                value='=IF(COUNT(D12:D17)>0,SUM(D12:D17),"")',
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_INT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        ws.row_dimensions[total_row].height = 22
+        ws.row_dimensions[19].height = 10
+
+    def _render_listing_status_block(
+        self,
+        ws: Worksheet,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        start_row: int,
+    ) -> None:
+        last = payload.matrix_last_row
+        status_col = MATRIX_COLS["listing_status"]
+        header_row = start_row + 1
+        first_data_row = start_row + 2
+        total_row = first_data_row + len(LISTING_STATUS_CANONICAL_ROWS)
+
+        write_subsection_banner(
+            ws,
+            theme,
+            row=start_row,
+            text="Listing Status Mix (Active vs. Delisted / Acquired — Anti-Survivorship Coverage)",
+            span_cols=4,
+        )
+        write_navy_headers(
+            ws,
+            theme,
+            row=header_row,
+            headers=(
+                ("Listing Status", "left"),
+                ("Loaded Cases", "right"),
+                ("Loaded Matrix Share", "right"),
+                ("Terminal Join Guidance", "left"),
+            ),
+        )
+
+        for idx, (status_label, note) in enumerate(LISTING_STATUS_CANONICAL_ROWS):
+            r = first_data_row + idx
+            zebra = (idx % 2) == 1
+            count_formula = (
+                f"=COUNTIF('Precedent Matrix'!${status_col}$5:${status_col}${last}, "
+                f'"{status_label}")'
+            )
+            share_formula = f'=IFERROR(B{r}/$B${total_row},"")'
+
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=1,
+                rendered=RenderedCell(
+                    value=status_label,
+                    badge=LISTING_STATUS_BADGES.get(status_label),
+                ),
+                horizontal="left",
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=2,
+                rendered=RenderedCell(
+                    value=count_formula,
+                    role=CellRole.CROSS_SHEET_FORMULA,
+                    number_format=FMT_INT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=3,
+                rendered=RenderedCell(
+                    value=share_formula,
+                    role=CellRole.SAME_SHEET_FORMULA,
+                    number_format=FMT_PERCENT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=4,
+                rendered=RenderedCell(value=note),
+                is_zebra=zebra,
+            )
+            lines = estimate_wrapped_line_count(note, self._STRUCTURAL_COLUMN_WIDTHS[3], bold=False)
+            ws.row_dimensions[r].height = estimate_wrapped_row_height(
+                lines, font_size=10, min_height=22.0
+            )
+
+        last_data_row = total_row - 1
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=1,
+            rendered=RenderedCell(value="Total Loaded Precedents", bold=True),
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=2,
+            rendered=RenderedCell(
+                value=f"=SUM(B{first_data_row}:B{last_data_row})",
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_INT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=3,
+            rendered=RenderedCell(
+                value=f'=IF($B${total_row}>0,SUM(C{first_data_row}:C{last_data_row}),"")',
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_PERCENT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=4,
+            rendered=RenderedCell(value=None),
+            is_summary=True,
+        )
+        ws.row_dimensions[total_row].height = 22
+        ws.row_dimensions[total_row + 1].height = 10
+
+    def _render_domain_mix_block(
+        self,
+        ws: Worksheet,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        start_row: int,
+    ) -> None:
+        last = payload.matrix_last_row
+        domain_col = MATRIX_COLS["domain"]
+        header_row = start_row + 1
+        first_data_row = start_row + 2
+        total_row = first_data_row + len(DOMAIN_CANONICAL_ROWS)
+        has_domain_pool = bool(payload.domain_counts)
+
+        write_subsection_banner(
+            ws,
+            theme,
+            row=start_row,
+            text="Domain Mix (Direct Peer vs. Outside-Industry Structural Analogs)",
+            span_cols=4,
+        )
+        write_navy_headers(
+            ws,
+            theme,
+            row=header_row,
+            headers=(
+                ("Domain", "left"),
+                ("Loaded Cases", "right"),
+                ("Loaded Matrix Share", "right"),
+                ("Full Cohort Cases", "right"),
+            ),
+        )
+
+        for idx, (domain_label, aliases) in enumerate(DOMAIN_CANONICAL_ROWS):
+            r = first_data_row + idx
+            zebra = (idx % 2) == 1
+            count_formula = (
+                f"=COUNTIF('Precedent Matrix'!${domain_col}$5:${domain_col}${last}, "
+                f'"{domain_label}")'
+            )
+            share_formula = f'=IFERROR(B{r}/$B${total_row},"")'
+            cohort_count = lookup_case_insensitive_count(
+                payload.domain_counts if has_domain_pool else None,
+                aliases,
+                has_cohort_pool=has_domain_pool,
+            )
+
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=1,
+                rendered=RenderedCell(
+                    value=domain_label,
+                    badge=DOMAIN_BADGES.get(domain_label),
+                ),
+                horizontal="left",
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=2,
+                rendered=RenderedCell(
+                    value=count_formula,
+                    role=CellRole.CROSS_SHEET_FORMULA,
+                    number_format=FMT_INT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=3,
+                rendered=RenderedCell(
+                    value=share_formula,
+                    role=CellRole.SAME_SHEET_FORMULA,
+                    number_format=FMT_PERCENT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=4,
+                rendered=RenderedCell(
+                    value=cohort_count,
+                    role=CellRole.INPUT_BLUE,
+                    number_format=FMT_INT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            ws.row_dimensions[r].height = 20
+
+        last_data_row = total_row - 1
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=1,
+            rendered=RenderedCell(value="Total Loaded Precedents", bold=True),
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=2,
+            rendered=RenderedCell(
+                value=f"=SUM(B{first_data_row}:B{last_data_row})",
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_INT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=3,
+            rendered=RenderedCell(
+                value=f'=IF($B${total_row}>0,SUM(C{first_data_row}:C{last_data_row}),"")',
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_PERCENT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=4,
+            rendered=RenderedCell(
+                value=f'=IF(COUNT(D{first_data_row}:D{last_data_row})>0,'
+                f'SUM(D{first_data_row}:D{last_data_row}),"")',
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_INT,
+                bold=True,
+            ),
+            horizontal="right",
+            wrap_text=False,
+            is_summary=True,
+        )
+        ws.row_dimensions[total_row].height = 22
+
+    def _render_unpooled_trajectory_block(
+        self,
+        ws: Worksheet,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        start_row: int,
+    ) -> None:
+        last = payload.matrix_last_row
+        header_row = start_row + 1
+        first_data_row = start_row + 2
+
+        write_subsection_banner(
+            ws,
+            theme,
+            row=start_row,
+            text=(
+                "Optional KB XBRL Fiscal Trajectory Summary "
+                "(Directional Only — Annual FY and Standalone Quarterly Never Pooled)"
+            ),
+            span_cols=10,
+        )
+        headers: list[tuple[str, str]] = [
+            ("Fiscal Period Basis", "left"),
+            ("Measured Cases", "right"),
+        ] + [(hdr, "right") for hdr, _col, _fmt in self._TRAJECTORY_METRICS]
+        write_navy_headers(ws, theme, row=header_row, headers=headers)
+
+        basis_col = MATRIX_COLS["period_basis"]
+        for idx, (row_label, basis_token, formula_builder) in enumerate(self._TRAJECTORY_ROWS):
+            r = first_data_row + idx
+            zebra = (idx % 2) == 1
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=1,
+                rendered=RenderedCell(value=row_label, bold=True),
+                is_zebra=zebra,
+            )
+            count_formula = (
+                f"=COUNTIF('Precedent Matrix'!${basis_col}$5:${basis_col}${last}, "
+                f'"{basis_token}")'
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=2,
+                rendered=RenderedCell(
+                    value=count_formula,
+                    role=CellRole.CROSS_SHEET_FORMULA,
+                    number_format=FMT_INT,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            for metric_offset, (_hdr, matrix_col, num_fmt) in enumerate(self._TRAJECTORY_METRICS):
+                col_idx = 3 + metric_offset
+                cell_ref = f"{get_column_letter(col_idx)}{r}"
+                stat_formula = formula_builder(cell_ref, matrix_col, last, basis_token)
+                apply_rendered_cell(
+                    ws,
+                    theme,
+                    row=r,
+                    col=col_idx,
+                    rendered=RenderedCell(
+                        value=stat_formula,
+                        role=CellRole.CROSS_SHEET_FORMULA,
+                        number_format=num_fmt,
+                    ),
+                    horizontal="right",
+                    wrap_text=False,
+                    is_zebra=zebra,
+                )
+            ws.row_dimensions[r].height = 21
+
+    @classmethod
+    def _apply_column_widths(cls, ws: Worksheet, *, include_financials: bool) -> None:
+        widths = (
+            cls._STRUCTURAL_COLUMN_WIDTHS + cls._FINANCIAL_EXTRA_WIDTHS
+            if include_financials
+            else cls._STRUCTURAL_COLUMN_WIDTHS
+        )
+        for idx, width in enumerate(widths, start=1):
+            ws.column_dimensions[get_column_letter(idx)].width = width
+
+
+# ── Universal Spine Sheet 2: Precedent Matrix ────────────────────────────────
+
+
+class PrecedentMatrixSheet(WorkbookSheet):
+    """Terminal-ready structural Precedent Matrix (A..Q default; R..Z opt-in KB XBRL)."""
+
+    sheet_title = "Precedent Matrix"
+
+    def _columns(
+        self,
+        payload: WorkbookPayload,
+        *,
+        include_financials: bool,
+    ) -> tuple[ColumnStrategy, ...]:
+        arc_cik_map = payload.arc_cik_map
+        arc_filing_counts = payload.arc_filing_counts
+
+        pre_op_col = MATRIX_COLS["pre_op_margin"]
+        post_op_col = MATRIX_COLS["post_op_margin"]
+        pre_fcf_col = MATRIX_COLS["pre_fcf_margin"]
+        post_fcf_col = MATRIX_COLS["post_fcf_margin"]
+
+        def _extract_filing_count(row: Mapping[str, Any]) -> int | None:
+            for key in ("sec_filing_count", "situation_count", "milestone_count"):
+                val = optional_int(row.get(key))
+                if val is not None and val > 0:
+                    return val
+            arc_id = row.get("arc_id")
+            return arc_filing_counts.get(arc_id) if arc_id is not None else None
+
+        by_key: dict[str, ColumnStrategy] = {
+            "ticker": TickerColumn(),
+            "cik": TextColumn(
+                "CIK",
+                lambda r: resolve_row_cik(r, fallback_by_arc_id=arc_cik_map),
+                min_width=13,
+                max_width=14,
+                horizontal="center",
+                wrap_text=False,
+                number_format=FMT_TEXT,
+            ),
+            "listing_status": BadgeColumn(
+                "Listing Status",
+                resolve_listing_status,
+                LISTING_STATUS_BADGES,
+                min_width=18,
+                max_width=20,
+            ),
+            "company": TextColumn(
+                "Company",
+                lambda r: clean_optional_str(r.get("company")),
+                min_width=18,
+                max_width=30,
+            ),
+            "sic_code": TextColumn(
+                "SIC Code",
+                lambda r: clean_optional_str(r.get("sic_code")),
+                min_width=10,
+                max_width=11,
+                horizontal="center",
+                wrap_text=False,
+                number_format=FMT_TEXT,
+            ),
+            "sic_industry": TextColumn(
+                "Industry (SIC)",
+                format_sic_industry,
+                min_width=20,
+                max_width=32,
+            ),
+            "domain": BadgeColumn(
+                "Domain",
+                lambda r: humanize_label(r.get("domain_label")),
+                DOMAIN_BADGES,
+                min_width=16,
+                max_width=20,
+            ),
+            "start_date": DateColumn(
+                "Episode Start Date",
+                lambda r: parse_excel_date(r.get("start_date")),
+            ),
+            "end_date": DateColumn(
+                "Episode End Date",
+                lambda r: parse_excel_date(r.get("end_date")),
+            ),
+            "case_label": TextColumn(
+                "Precedent Case",
+                lambda r: humanize_label(r.get("case_label") or r.get("compressed_label")),
+                min_width=24,
+                max_width=40,
+            ),
+            "play": TextColumn(
+                "Strategic Play",
+                lambda r: humanize_label(r.get("play_label")),
+                min_width=18,
+                max_width=26,
+            ),
+            "vehicle": TextColumn(
+                "Execution Vehicle",
+                lambda r: humanize_label(r.get("vehicle_label")),
+                min_width=16,
+                max_width=24,
+            ),
+            "catalyst": TextColumn(
+                "Catalyst",
+                lambda r: humanize_label(r.get("catalyst_label")),
+                min_width=16,
+                max_width=24,
+            ),
+            "outcome": BadgeColumn(
+                "Outcome",
+                lambda r: humanize_label(r.get("outcome_label")),
+                OUTCOME_BADGES,
+                min_width=18,
+                max_width=22,
+            ),
+            "outcome_summary": TextColumn(
+                "Operational Mechanics & Outcome",
+                lambda r: clean_optional_str(r.get("outcome_summary")),
+                min_width=40,
+                max_width=64,
+            ),
+            "sec_filings": NumericInputColumn(
+                "SEC Filings",
+                _extract_filing_count,
+                FMT_INT,
+                min_width=12,
+                max_width=14,
+                display_hint="1,234",
+            ),
+            "primary_sec_filing": HyperlinkColumn(
+                "Primary SEC Filing",
+                lambda r: clean_optional_str(r.get("primary_sec_url")),
+                primary_filing_display_label,
+                fallback_label="SEC Filing",
+                min_width=18,
+                max_width=24,
+            ),
+            "period_basis": TextColumn(
+                "Period Basis",
+                effective_period_basis,
+                min_width=13,
+                max_width=16,
+                horizontal="center",
+                wrap_text=False,
+            ),
+            "pre_rev": NumericInputColumn(
+                "Pre Rev ($M)",
+                lambda r: optional_number(r.get("pre_revenue_m")),
+                FMT_CURRENCY_M,
+            ),
+            "post_rev": NumericInputColumn(
+                "Post Rev ($M)",
+                lambda r: optional_number(r.get("post_revenue_m")),
+                FMT_CURRENCY_M,
+            ),
+            "pre_op_margin": NumericInputColumn(
+                "Pre Op Margin",
+                lambda r: optional_number(r.get("pre_op_margin_ratio")),
+                FMT_PERCENT,
+            ),
+            "post_op_margin": NumericInputColumn(
+                "Post Op Margin",
+                lambda r: optional_number(r.get("post_op_margin_ratio")),
+                FMT_PERCENT,
+            ),
+            "op_margin_delta": FormulaColumn(
+                "Op Margin Delta (bps)",
+                lambda _r, row_idx: (
+                    f"=IF(AND(ISNUMBER({pre_op_col}{row_idx}),ISNUMBER({post_op_col}{row_idx})),"
+                    f'ROUND(({post_op_col}{row_idx}-{pre_op_col}{row_idx})*10000,0),"")'
+                ),
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_BPS_DELTA,
+            ),
+            "pre_fcf_margin": NumericInputColumn(
+                "Pre FCF Margin",
+                lambda r: optional_number(r.get("pre_fcf_margin_ratio")),
+                FMT_PERCENT,
+            ),
+            "post_fcf_margin": NumericInputColumn(
+                "Post FCF Margin",
+                lambda r: optional_number(r.get("post_fcf_margin_ratio")),
+                FMT_PERCENT,
+            ),
+            "fcf_margin_delta": FormulaColumn(
+                "FCF Margin Delta (bps)",
+                lambda _r, row_idx: (
+                    f"=IF(AND(ISNUMBER({pre_fcf_col}{row_idx}),ISNUMBER({post_fcf_col}{row_idx})),"
+                    f'ROUND(({post_fcf_col}{row_idx}-{pre_fcf_col}{row_idx})*10000,0),"")'
+                ),
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_BPS_DELTA,
+            ),
+        }
+        active_keys = (
+            _MATRIX_ALL_COLUMN_KEYS if include_financials else _MATRIX_STRUCTURAL_COLUMN_KEYS
+        )
+        return tuple(by_key[key] for key in active_keys)
+
+    def render(
+        self,
+        wb: Workbook,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        include_financials: bool = False,
+    ) -> Worksheet:
+        ws = wb.create_sheet(title=self.sheet_title)
+        configure_institutional_sheet(ws, freeze_cell="E5")
+
+        columns = self._columns(payload, include_financials=include_financials)
+        title = (
+            humanize_label(payload.cohort_header.get("title")) or "SEC Precedent Comparison Matrix"
+        )
+        subtitle = (
+            "FactSet/Bloomberg/CapIQ-ready structural precedent comps — clean tickers, 10-digit "
+            "CIKs, native YYYY-MM-DD episode date windows, operational mechanics, EDGAR trails, "
+            "plus opt-in directional KB XBRL financials in Columns R:Z (blank = unmeasured)"
+            if include_financials
+            else "FactSet/Bloomberg/CapIQ-ready structural precedent comps — clean tickers (blank "
+            "if delisted/unmapped), 10-digit CIKs, native YYYY-MM-DD episode date windows "
+            "(Columns H:I), operational mechanics, and clickable EDGAR links"
+        )
+        write_sheet_banner(ws, theme, title=title, subtitle=subtitle, span_cols=len(columns))
+        render_strategy_table(
+            ws,
+            theme,
+            header_row=4,
+            columns=columns,
+            rows=payload.precedent_rows,
+            font_size=10,
+            enable_autofilter=True,
+        )
+        update_banner_subtitle_height(ws, subtitle, len(columns))
+        return ws
+
+
+# ── Universal Spine Sheet 3: SEC Filing Trail ────────────────────────────────
+
+
+class FilingTrailSheet(WorkbookSheet):
+    """Columns A..K chronological SEC milestone filing trail with 10-digit CIK & EDGAR links."""
+
+    sheet_title = "SEC Filing Trail"
+
+    def _columns(self, payload: WorkbookPayload) -> tuple[ColumnStrategy, ...]:
+        arc_cik_map = payload.arc_cik_map
+        return (
+            TickerColumn(),
+            TextColumn(
+                "CIK",
+                lambda r: resolve_row_cik(r, fallback_by_arc_id=arc_cik_map),
+                min_width=13,
+                max_width=14,
+                horizontal="center",
+                wrap_text=False,
+                number_format=FMT_TEXT,
+            ),
+            TextColumn(
+                "Company",
+                lambda r: clean_optional_str(r.get("company")),
+                min_width=16,
+                max_width=26,
+            ),
+            TextColumn(
+                "Precedent Case",
+                lambda r: humanize_label(r.get("case_label")),
+                min_width=22,
+                max_width=38,
+            ),
+            DateColumn(
+                "Filing Date",
+                lambda r: parse_excel_date(r.get("filing_date")),
+            ),
+            TextColumn(
+                "Form & Section",
+                lambda r: clean_optional_str(r.get("form_and_section")),
+                min_width=16,
+                max_width=24,
+            ),
+            TextColumn(
+                "Stage",
+                lambda r: humanize_label(r.get("stage_label")),
+                min_width=13,
+                max_width=18,
+                horizontal="center",
+                wrap_text=False,
+            ),
+            TextColumn(
+                "Direction",
+                lambda r: humanize_label(r.get("direction_label")),
+                min_width=13,
+                max_width=18,
+                horizontal="center",
+                wrap_text=False,
+            ),
+            TextColumn(
+                "Disclosed Action",
+                lambda r: clean_optional_str(r.get("action")),
+                min_width=38,
+                max_width=62,
+            ),
+            TextColumn(
+                "Stated Motivation",
+                lambda r: clean_optional_str(r.get("motivation")),
+                min_width=34,
+                max_width=56,
+            ),
+            HyperlinkColumn(
+                "SEC Filing Link",
+                lambda r: clean_optional_str(r.get("sec_url")),
+                lambda r: (
+                    clean_optional_str(r.get("accession_number"))
+                    or clean_optional_str(r.get("form_and_section"))
+                ),
+                fallback_label="EDGAR Filing",
+                min_width=20,
+                max_width=26,
+            ),
+        )
+
+    def render(
+        self,
+        wb: Workbook,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        include_financials: bool = False,
+    ) -> Worksheet:
+        ws = wb.create_sheet(title=self.sheet_title)
+        configure_institutional_sheet(ws, freeze_cell="D5")
+
+        columns = self._columns(payload)
+        subtitle = (
+            "Chronological non-procedural SEC filing milestones backing the loaded "
+            "precedent cases with 10-digit CIKs and direct EDGAR accession links"
+        )
+        write_sheet_banner(
+            ws,
+            theme,
+            title="SEC Milestone Filing Provenance Trail",
+            subtitle=subtitle,
+            span_cols=len(columns),
+        )
+        render_strategy_table(
+            ws,
+            theme,
+            header_row=4,
+            columns=columns,
+            rows=payload.filing_trail_rows,
+            font_size=9,
+            enable_autofilter=True,
+        )
+        update_banner_subtitle_height(ws, subtitle, len(columns))
+        return ws
+
+
+# ── Context Strategy 1: Disclosure Wire (Mode A Watchlist Triage, Sheet 1) ──
+
+
+class DisclosureWireSheet(ContextSheetStrategy):
+    """Placed as Sheet 1 when ``wire_rows`` is non-empty (Mode A watchlist triage)."""
+
+    mode = "wire"
+    sheet_title = "Disclosure Wire"
+    sheet_position = 0
+
+    def matches(self, payload: WorkbookPayload) -> bool:
+        return bool(payload.wire_rows)
+
+    def _columns(self) -> tuple[ColumnStrategy, ...]:
+        return (
+            TickerColumn(),
+            TextColumn(
+                "CIK",
+                lambda r: resolve_row_cik(r),
+                min_width=13,
+                max_width=14,
+                horizontal="center",
+                wrap_text=False,
+                number_format=FMT_TEXT,
+            ),
+            TextColumn(
+                "Company",
+                lambda r: clean_optional_str(r.get("company")),
+                min_width=18,
+                max_width=28,
+            ),
+            TextColumn(
+                "Industry (SIC)",
+                format_sic_industry,
+                min_width=18,
+                max_width=28,
+            ),
+            DateColumn(
+                "Filing Date",
+                lambda r: parse_excel_date(r.get("filing_date")),
+            ),
+            TextColumn(
+                "Form & Section",
+                lambda r: clean_optional_str(r.get("form_and_section")),
+                min_width=16,
+                max_width=24,
+            ),
+            BadgeColumn(
+                "Stitch Status",
+                lambda r: humanize_label(r.get("stitch_state")),
+                STITCH_BADGES,
+                min_width=16,
+                max_width=20,
+            ),
+            TextColumn(
+                "Strategic Play",
+                lambda r: humanize_label(r.get("play_label")),
+                min_width=18,
+                max_width=26,
+            ),
+            TextColumn(
+                "Execution Vehicle",
+                lambda r: humanize_label(r.get("vehicle_label")),
+                min_width=16,
+                max_width=24,
+            ),
+            TextColumn(
+                "Catalyst",
+                lambda r: humanize_label(r.get("catalyst_label")),
+                min_width=16,
+                max_width=24,
+            ),
+            NumericInputColumn(
+                "Cohort Precedents",
+                wire_precedent_count,
+                FMT_INT,
+                min_width=16,
+                max_width=19,
+                display_hint="1,234",
+            ),
+            TextColumn(
+                "Disclosed Action",
+                lambda r: clean_optional_str(r.get("action")),
+                min_width=38,
+                max_width=62,
+            ),
+            TextColumn(
+                "Stated Motivation",
+                lambda r: clean_optional_str(r.get("motivation")),
+                min_width=34,
+                max_width=56,
+            ),
+            HyperlinkColumn(
+                "SEC Filing Link",
+                lambda r: clean_optional_str(r.get("sec_url")),
+                lambda r: (
+                    clean_optional_str(r.get("accession_number"))
+                    or clean_optional_str(r.get("form_and_section"))
+                ),
+                fallback_label="EDGAR Filing",
+                min_width=20,
+                max_width=26,
+            ),
+        )
+
+    def render(
+        self,
+        wb: Workbook,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        include_financials: bool = False,
+    ) -> Worksheet:
+        ws = wb.create_sheet(title=self.sheet_title)
+        configure_institutional_sheet(ws, freeze_cell="D5")
+
+        columns = self._columns()
+        subtitle = (
+            "Material recent SEC disclosures classified by 10-digit CIK, cohort stitch state, "
+            "matched precedent depth, and direct EDGAR accession links"
+        )
+        write_sheet_banner(
+            ws,
+            theme,
+            title="SEC Disclosure Wire — Recent Filing Situations & Cohort Triage",
+            subtitle=subtitle,
+            span_cols=len(columns),
+        )
+        render_strategy_table(
+            ws,
+            theme,
+            header_row=4,
+            columns=columns,
+            rows=payload.wire_rows,
+            font_size=10,
+            enable_autofilter=True,
+        )
+        update_banner_subtitle_height(ws, subtitle, len(columns))
+        return ws
+
+
+# ── Context Strategy 2: Condition Scorecard (Mode B Subject Stress-Test, Sheet 3)
+
+
+@dataclass(frozen=True)
+class _AnchorMetricRowSpec:
+    """Declarative row spec for the opt-in Subject Company Unpooled Financial Card."""
+
+    label: str
+    key: str
+    number_format: str
+    note: str
+
+    def benchmark_rendered_cell(self, last_matrix_row: int, excel_row: int) -> RenderedCell:
+        return RenderedCell(
+            value=None,
+            role=CellRole.BODY_TEXT,
+            number_format=self.number_format,
+        )
+
+
+@dataclass(frozen=True)
+class _BenchmarkedAnchorMetricRowSpec(_AnchorMetricRowSpec):
+    """Opt-in anchor metric row paired with a live same-basis Precedent Matrix benchmark."""
+
+    matrix_col: str
+
+    def benchmark_rendered_cell(self, last_matrix_row: int, excel_row: int) -> RenderedCell:
+        basis_col = MATRIX_COLS["period_basis"]
+        formula = (
+            f"=IFERROR(AVERAGEIFS('Precedent Matrix'!{self.matrix_col}$5:"
+            f"{self.matrix_col}${last_matrix_row}, "
+            f"'Precedent Matrix'!${basis_col}$5:${basis_col}${last_matrix_row}, C{excel_row}), \"\")"
+        )
+        return RenderedCell(
+            value=formula,
+            role=CellRole.CROSS_SHEET_FORMULA,
+            number_format=self.number_format,
+        )
+
+
+class ConditionScorecardSheet(ContextSheetStrategy):
+    """Placed as Sheet 3 when ``anchor_context`` or ``condition_rows`` is non-empty."""
+
+    mode = "anchor"
+    sheet_title = "Condition Scorecard"
+    sheet_position = 2
+
+    _CARD_HEADERS: tuple[tuple[str, str], ...] = (
+        ("Subject Baseline Metric", "left"),
+        ("Subject Value", "right"),
+        ("Period Basis", "center"),
+        ("Same-Basis Precedent Avg", "right"),
+        ("Reporting Window & Definition", "left"),
+    )
+
+    _METRIC_SPECS: tuple[_AnchorMetricRowSpec, ...] = (
+        _BenchmarkedAnchorMetricRowSpec(
+            "Revenue ($M)",
+            "revenue_m",
+            FMT_CURRENCY_M,
+            "Latest reported period revenue (USD millions, unpooled)",
+            matrix_col=MATRIX_COLS["pre_rev"],
+        ),
+        _BenchmarkedAnchorMetricRowSpec(
+            "Operating Margin",
+            "operating_margin_ratio",
+            FMT_PERCENT,
+            "Operating income / revenue on locked period basis",
+            matrix_col=MATRIX_COLS["pre_op_margin"],
+        ),
+        _AnchorMetricRowSpec(
+            "Free Cash Flow ($M)",
+            "fcf_m",
+            FMT_CURRENCY_M,
+            "Operating cash flow less capital expenditures (USD millions)",
+        ),
+        _BenchmarkedAnchorMetricRowSpec(
+            "FCF Margin",
+            "fcf_margin_ratio",
+            FMT_PERCENT,
+            "Free cash flow / revenue on locked period basis",
+            matrix_col=MATRIX_COLS["pre_fcf_margin"],
+        ),
+        _AnchorMetricRowSpec(
+            "Cash & Equivalents ($M)",
+            "cash_m",
+            FMT_CURRENCY_M,
+            "Balance sheet cash and short-term investments (USD millions)",
+        ),
+        _AnchorMetricRowSpec(
+            "Total Debt ($M)",
+            "total_debt_m",
+            FMT_CURRENCY_M,
+            "Short-term plus long-term debt obligations (USD millions)",
+        ),
+        _AnchorMetricRowSpec(
+            "Debt / Total Assets",
+            "debt_to_assets_ratio",
+            FMT_PERCENT,
+            "Total debt / total assets balance-sheet leverage ratio",
+        ),
+    )
+
+    def matches(self, payload: WorkbookPayload) -> bool:
+        return payload.anchor_context is not None or bool(payload.condition_rows)
+
+    def _condition_columns(self) -> tuple[ColumnStrategy, ...]:
+        return (
+            TextColumn(
+                "Transfer Condition",
+                lambda r: clean_optional_str(r.get("condition")),
+                min_width=22,
+                max_width=32,
+                bold=True,
+            ),
+            TextColumn(
+                "Precedent Benchmark",
+                lambda r: clean_optional_str(r.get("precedent_benchmark")),
+                min_width=24,
+                max_width=36,
+            ),
+            TextColumn(
+                "Subject Anchor Status",
+                lambda r: clean_optional_str(r.get("anchor_status")),
+                min_width=24,
+                max_width=36,
+            ),
+            BadgeColumn(
+                "Transfer Verdict",
+                lambda r: humanize_label(r.get("verdict")),
+                VERDICT_BADGES,
+                min_width=16,
+                max_width=22,
+            ),
+            TextColumn(
+                "Filing & Cohort Evidence",
+                lambda r: clean_optional_str(r.get("evidence")),
+                min_width=36,
+                max_width=58,
+            ),
+        )
+
+    def render(
+        self,
+        wb: Workbook,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        include_financials: bool = False,
+    ) -> Worksheet:
+        ws = wb.create_sheet(title=self.sheet_title)
+        configure_institutional_sheet(ws, freeze_cell=None)
+
+        anchor: Mapping[str, Any] = payload.anchor_context or {}
+        ticker = format_clean_ticker(anchor)
+        cik = resolve_row_cik(anchor)
+        company = clean_optional_str(anchor.get("company"))
+        sic_code = clean_optional_str(anchor.get("sic_code"))
+        sic_industry = format_sic_industry(anchor)
+        baseline_ind = humanize_label(anchor.get("baseline_industry"))
+
+        entity_parts = [p for p in (ticker, company) if p]
+        title_prefix = " — ".join(entity_parts) or "Subject Anchor"
+        sic_display = (
+            f"{sic_code} ({sic_industry})"
+            if sic_code and sic_industry and sic_industry != f"SIC {sic_code}"
+            else (sic_industry or sic_code or "Unclassified")
+        )
+        subtitle = (
+            f"Ticker: {ticker or 'Unmapped'} | "
+            f"CIK: {cik or 'Unmapped'} | "
+            f"SIC: {sic_display} | "
+            f"Domain: {baseline_ind or 'Unclassified'}"
+        )
+        write_sheet_banner(
+            ws,
+            theme,
+            title=f"{title_prefix} | Precedent Condition Scorecard",
+            subtitle=subtitle,
+            span_cols=5,
+        )
+
+        write_subsection_banner(
+            ws,
+            theme,
+            row=4,
+            text="Precedent Condition Transfer Scorecard",
+            span_cols=5,
+        )
+        last_condition_row = render_strategy_table(
+            ws,
+            theme,
+            header_row=5,
+            columns=self._condition_columns(),
+            rows=payload.condition_rows,
+            font_size=10,
+            enable_autofilter=False,
+        )
+
+        if include_financials:
+            spacer_row = last_condition_row + 1
+            ws.row_dimensions[spacer_row].height = 10
+            card_start_row = spacer_row + 1
+            card_row_specs = self._render_optional_kb_financial_card(
+                ws, payload, anchor, theme, start_row=card_start_row
+            )
+            update_header_row_height(
+                ws, card_start_row + 1, [hdr for hdr, _align in self._CARD_HEADERS]
+            )
+            size_wrapped_rows(ws, card_row_specs, font_size=10, min_height=22.0)
+
+        update_banner_subtitle_height(ws, subtitle, 5)
+        return ws
+
+    def _render_optional_kb_financial_card(
+        self,
+        ws: Worksheet,
+        payload: WorkbookPayload,
+        anchor: Mapping[str, Any],
+        theme: InstitutionalTheme,
+        *,
+        start_row: int,
+    ) -> list[tuple[int, tuple[tuple[int, str | None, bool], ...]]]:
+        last = payload.matrix_last_row
+        period_basis = clean_optional_str(anchor.get("period_basis"))
+        latest_period = clean_optional_str(anchor.get("latest_period"))
+
+        write_subsection_banner(
+            ws,
+            theme,
+            row=start_row,
+            text=(
+                "Optional KB XBRL Subject Financial Snapshot "
+                "(Directional Context — Strictly Unpooled Period Basis)"
+            ),
+            span_cols=5,
+        )
+        write_navy_headers(
+            ws,
+            theme,
+            row=start_row + 1,
+            headers=self._CARD_HEADERS,
+        )
+
+        window_prefix = f"{latest_period}: " if latest_period else ""
+        card_row_specs: list[tuple[int, tuple[tuple[int, str | None, bool], ...]]] = []
+        for idx, spec in enumerate(self._METRIC_SPECS):
+            r = start_row + 2 + idx
+            zebra = (idx % 2) == 1
+            metric_val = optional_number(anchor.get(spec.key))
+            bench_cell = spec.benchmark_rendered_cell(last, r)
+            window_note = f"{window_prefix}{spec.note}"
+
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=1,
+                rendered=RenderedCell(value=spec.label, bold=True),
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=2,
+                rendered=RenderedCell(
+                    value=metric_val,
+                    role=CellRole.INPUT_BLUE,
+                    number_format=spec.number_format,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=3,
+                rendered=RenderedCell(value=period_basis),
+                horizontal="center",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=4,
+                rendered=bench_cell,
+                horizontal="right",
+                wrap_text=False,
+                is_zebra=zebra,
+            )
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=r,
+                col=5,
+                rendered=RenderedCell(value=window_note),
+                is_zebra=zebra,
+            )
+            card_row_specs.append((r, ((1, spec.label, True), (5, window_note, False))))
+
+        return card_row_specs
+
+
+# Backward-compatible class alias for callers importing the legacy symbol.
+AnchorScorecardSheet = ConditionScorecardSheet
+
+
+# ── Context Strategy 3: Sector Breakdown (Mode C Top-Down Sweep, Sheet 3) ───
+
+
+class SectorBreakdownSheet(ContextSheetStrategy):
+    """Placed as Sheet 3 on anchor-less Mode C sweeps with live ``=COUNTIFS`` formulas."""
+
+    mode = "sweep"
+    sheet_title = "Sector Breakdown"
+    sheet_position = 2
+
+    def matches(self, payload: WorkbookPayload) -> bool:
+        return True
+
+    @staticmethod
+    def _distinct_sectors(precedent_rows: Sequence[Mapping[str, Any]]) -> list[str]:
+        counts: Counter[str] = Counter(filter(None, map(format_sic_industry, precedent_rows)))
+        ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return [sector for sector, _cnt in ordered]
+
+    def _columns(self, last_matrix_row: int, total_row: int) -> tuple[ColumnStrategy, ...]:
+        ind_col = MATRIX_COLS["sic_industry"]
+        out_col = MATRIX_COLS["outcome"]
+        ind_range = f"'Precedent Matrix'!${ind_col}$5:${ind_col}${last_matrix_row}"
+        out_range = f"'Precedent Matrix'!${out_col}$5:${out_col}${last_matrix_row}"
+        return (
+            TextColumn(
+                "Industry (SIC)",
+                lambda r: clean_optional_str(r.get("industry")),
+                min_width=24,
+                max_width=38,
+                bold=True,
+            ),
+            FormulaColumn(
+                "Cases",
+                lambda _r, row_idx: f"=COUNTIFS({ind_range}, $A{row_idx})",
+                role=CellRole.CROSS_SHEET_FORMULA,
+                number_format=FMT_INT,
+                min_width=12,
+                max_width=15,
+            ),
+            FormulaColumn(
+                "Matrix Share",
+                lambda _r, row_idx: f'=IFERROR(B{row_idx}/$B${total_row},"")',
+                role=CellRole.SAME_SHEET_FORMULA,
+                number_format=FMT_PERCENT,
+                min_width=14,
+                max_width=16,
+            ),
+            FormulaColumn(
+                "Expanded",
+                lambda _r, row_idx: (
+                    f'=COUNTIFS({ind_range}, $A{row_idx}, {out_range}, "Expanded / Succeeded")'
+                ),
+                role=CellRole.CROSS_SHEET_FORMULA,
+                number_format=FMT_INT,
+                min_width=13,
+                max_width=16,
+            ),
+            FormulaColumn(
+                "Pivoted",
+                lambda _r, row_idx: f'=COUNTIFS({ind_range}, $A{row_idx}, {out_range}, "Pivoted")',
+                role=CellRole.CROSS_SHEET_FORMULA,
+                number_format=FMT_INT,
+                min_width=13,
+                max_width=16,
+            ),
+            FormulaColumn(
+                "Failed / Abandoned",
+                lambda _r, row_idx: (
+                    f'=COUNTIFS({ind_range}, $A{row_idx}, {out_range}, "Failed")+'
+                    f'COUNTIFS({ind_range}, $A{row_idx}, {out_range}, "Abandoned")'
+                ),
+                role=CellRole.CROSS_SHEET_FORMULA,
+                number_format=FMT_INT,
+                min_width=18,
+                max_width=22,
+            ),
+            FormulaColumn(
+                "Merged / Ongoing",
+                lambda _r, row_idx: (
+                    f'=COUNTIFS({ind_range}, $A{row_idx}, {out_range}, "Merged")+'
+                    f'COUNTIFS({ind_range}, $A{row_idx}, {out_range}, "Ongoing")'
+                ),
+                role=CellRole.CROSS_SHEET_FORMULA,
+                number_format=FMT_INT,
+                min_width=17,
+                max_width=21,
+            ),
+        )
+
+    def render(
+        self,
+        wb: Workbook,
+        payload: WorkbookPayload,
+        theme: InstitutionalTheme,
+        *,
+        include_financials: bool = False,
+    ) -> Worksheet:
+        ws = wb.create_sheet(title=self.sheet_title)
+        configure_institutional_sheet(ws, freeze_cell="B5")
+
+        sectors = self._distinct_sectors(payload.precedent_rows)
+        sector_records = [{"industry": name} for name in sectors]
+        row_count = max(1, len(sector_records))
+        total_row = 5 + row_count
+        columns = self._columns(payload.matrix_last_row, total_row)
+
+        subtitle = (
+            "Live cross-sheet outcome counts across distinct SIC industries "
+            "represented in the Precedent Matrix"
+        )
+        write_sheet_banner(
+            ws,
+            theme,
+            title="Cross-Sector Precedent Distribution by SIC Industry",
+            subtitle=subtitle,
+            span_cols=len(columns),
+        )
+        last_data_row = render_strategy_table(
+            ws,
+            theme,
+            header_row=4,
+            columns=columns,
+            rows=sector_records,
+            font_size=10,
+            enable_autofilter=True,
+        )
+        update_banner_subtitle_height(ws, subtitle, len(columns))
+
+        apply_rendered_cell(
+            ws,
+            theme,
+            row=total_row,
+            col=1,
+            rendered=RenderedCell(value="Total Classified Sector Cases", bold=True),
+            is_summary=True,
+        )
+        summary_specs: tuple[tuple[int, str, str], ...] = (
+            (2, f"=SUM(B5:B{last_data_row})", FMT_INT),
+            (3, f'=IF($B${total_row}>0,SUM(C5:C{last_data_row}),"")', FMT_PERCENT),
+            (4, f"=SUM(D5:D{last_data_row})", FMT_INT),
+            (5, f"=SUM(E5:E{last_data_row})", FMT_INT),
+            (6, f"=SUM(F5:F{last_data_row})", FMT_INT),
+            (7, f"=SUM(G5:G{last_data_row})", FMT_INT),
+        )
+        for col_idx, sum_formula, num_fmt in summary_specs:
+            apply_rendered_cell(
+                ws,
+                theme,
+                row=total_row,
+                col=col_idx,
+                rendered=RenderedCell(
+                    value=sum_formula,
+                    role=CellRole.SAME_SHEET_FORMULA,
+                    number_format=num_fmt,
+                    bold=True,
+                ),
+                horizontal="right",
+                wrap_text=False,
+                is_summary=True,
+            )
+        ws.row_dimensions[total_row].height = 22
+        return ws
+
+
+# ── Strategy Registry & Workbook Compiler ───────────────────────────────────
+
+CONTEXT_STRATEGY_REGISTRY: tuple[ContextSheetStrategy, ...] = (
+    DisclosureWireSheet(),
+    ConditionScorecardSheet(),
+    SectorBreakdownSheet(),
+)
+
+
+def select_context_strategy(payload: WorkbookPayload) -> ContextSheetStrategy:
+    """Select the governing polymorphic ``ContextSheetStrategy`` from the registry."""
+    return next(strategy for strategy in CONTEXT_STRATEGY_REGISTRY if strategy.matches(payload))
+
+
+class PrecedentWorkbookCompiler:
+    """Deterministic 4-sheet institutional Precedent Matrix ``.xlsx`` compiler."""
+
+    def __init__(
+        self,
+        *,
+        strategies: Sequence[ContextSheetStrategy] = CONTEXT_STRATEGY_REGISTRY,
+        include_financials: bool = False,
+    ) -> None:
+        self._strategies = tuple(strategies)
+        self._include_financials = include_financials
+
+    def select_strategy(self, payload: WorkbookPayload) -> ContextSheetStrategy:
+        return next(strategy for strategy in self._strategies if strategy.matches(payload))
+
+    def compile(
+        self,
+        payload: WorkbookPayload,
+        *,
+        include_financials: bool | None = None,
+    ) -> Workbook:
+        render_financials = (
+            self._include_financials if include_financials is None else include_financials
+        )
+        wb = Workbook()
+        placeholder_sheet = wb.worksheets[0]
+
+        theme = InstitutionalTheme()
+        context_sheet = self.select_strategy(payload)
+        ordered_sheets: list[WorkbookSheet] = [
+            CohortSummarySheet(),
+            PrecedentMatrixSheet(),
+            FilingTrailSheet(),
+        ]
+        ordered_sheets.insert(context_sheet.sheet_position, context_sheet)
+
+        for sheet_spec in ordered_sheets:
+            sheet_spec.render(wb, payload, theme, include_financials=render_financials)
+
+        wb.remove(placeholder_sheet)
+
+        wb.properties.creator = "Slinky Precedent Compiler"
+        wb.properties.lastModifiedBy = "Slinky Precedent Compiler"
+        wb.properties.created = DETERMINISTIC_CREATED_AT
+        wb.properties.modified = DETERMINISTIC_CREATED_AT
+        return wb
+
+
+# ── Deterministic Byte-Identical XLSX Serializer ────────────────────────────
+
+_CREATED_TAG_RE = re.compile(r"(<(?:[\w]+:)?created\b[^>]*>).*?(</(?:[\w]+:)?created>)")
+_MODIFIED_TAG_RE = re.compile(r"(<(?:[\w]+:)?modified\b[^>]*>).*?(</(?:[\w]+:)?modified>)")
+
+
+def _canonicalize_core_xml(xml_bytes: bytes) -> bytes:
+    text = xml_bytes.decode("utf-8")
+    text = _CREATED_TAG_RE.sub(rf"\g<1>{_DETERMINISTIC_ISO_UTC}\g<2>", text)
+    text = _MODIFIED_TAG_RE.sub(rf"\g<1>{_DETERMINISTIC_ISO_UTC}\g<2>", text)
+    return text.encode("utf-8")
+
+
+def serialize_deterministic_workbook(wb: Workbook) -> bytes:
+    """Serialize ``wb`` into byte-identical ``.xlsx`` archive bytes across runs."""
+    wb.properties.created = DETERMINISTIC_CREATED_AT
+    wb.properties.modified = DETERMINISTIC_CREATED_AT
+
+    raw_buffer = io.BytesIO()
+    wb.save(raw_buffer)
+
+    canonical_buffer = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(raw_buffer.getvalue()), mode="r") as src_zip,
+        zipfile.ZipFile(
+            canonical_buffer,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=6,
+        ) as dst_zip,
+    ):
+        for filename in sorted(src_zip.namelist()):
+            entry_bytes = src_zip.read(filename)
+            if filename == "docProps/core.xml":
+                entry_bytes = _canonicalize_core_xml(entry_bytes)
+            info = zipfile.ZipInfo(filename=filename, date_time=_DETERMINISTIC_ZIP_TIMESTAMP)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o600 << 16
+            dst_zip.writestr(info, entry_bytes)
+
+    return canonical_buffer.getvalue()
+
+
+# ── Public Library Functions ─────────────────────────────────────────────────
+
+
+def compile_precedent_workbook(
+    payload: Mapping[str, Any],
+    *,
+    condition_rows: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    include_financials: bool = False,
+) -> Workbook:
+    """Compile an in-memory ``openpyxl.Workbook`` from a ``matrix_export`` payload."""
+    normalized = normalize_workbook_payload(payload, condition_rows=condition_rows)
+    compiler = PrecedentWorkbookCompiler(include_financials=include_financials)
+    return compiler.compile(normalized)
+
+
+def compile_precedent_workbook_bytes(
+    payload: Mapping[str, Any],
+    *,
+    condition_rows: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    include_financials: bool = False,
+) -> bytes:
+    """Compile deterministic byte-identical ``.xlsx`` bytes from ``payload``."""
+    wb = compile_precedent_workbook(
+        payload,
+        condition_rows=condition_rows,
+        include_financials=include_financials,
+    )
+    return serialize_deterministic_workbook(wb)
+
+
+def build_precedent_workbook(
+    payload: Mapping[str, Any],
+    output_path: str | Path,
+    *,
+    condition_rows: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    include_financials: bool = False,
+) -> dict[str, Any]:
+    """Compile and write deterministic ``.xlsx`` workbook to ``output_path``."""
+    normalized = normalize_workbook_payload(payload, condition_rows=condition_rows)
+    compiler = PrecedentWorkbookCompiler(include_financials=include_financials)
+    strategy = compiler.select_strategy(normalized)
+    wb = compiler.compile(normalized)
+    xlsx_bytes = serialize_deterministic_workbook(wb)
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(xlsx_bytes)
+
+    return {
+        "output": str(out),
+        "mode": strategy.mode,
+        "context_sheet": strategy.sheet_title,
+        "sheets": list(wb.sheetnames),
+        "include_financials": include_financials,
+        "precedent_count": len(normalized.precedent_rows),
+        "filing_trail_count": len(normalized.filing_trail_rows),
+        "condition_count": len(normalized.condition_rows),
+        "wire_count": len(normalized.wire_rows),
+        "bytes_written": len(xlsx_bytes),
+    }
+
+
+# ── Standalone CLI Entrypoint ────────────────────────────────────────────────
+
+
+def _read_json_input(path_or_dash: str) -> Any:
+    if path_or_dash == "-":
+        raw_stdin = sys.stdin.buffer.read().decode("utf-8-sig")
+        return json.loads(raw_stdin)
+    return json.loads(Path(path_or_dash).read_text(encoding="utf-8-sig"))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="build_precedent_workbook",
+        description=(
+            "Compile a deterministic 4-sheet FactSet/Bloomberg/CapIQ-ready structural "
+            "Precedent Matrix .xlsx workbook from Slinky KB matrix_export or wire_rows JSON."
+        ),
+    )
+    parser.add_argument(
+        "--input",
+        required=True,
+        help="Path to input JSON file (or '-' to read JSON from stdin).",
+    )
+    parser.add_argument(
+        "--output",
+        required=True,
+        help="Destination .xlsx path to write.",
+    )
+    parser.add_argument(
+        "--conditions-json",
+        default=None,
+        help="Optional path to JSON file containing condition_rows for Condition Scorecard.",
+    )
+    parser.add_argument(
+        "--include-financials",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt in to supplemental KB XBRL directional financial columns/sections "
+            "(strictly unpooled FY vs. Standalone Q; disabled by default)."
+        ),
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        raw_payload = _read_json_input(args.input)
+        extra_conditions = _read_json_input(args.conditions_json) if args.conditions_json else None
+        summary = build_precedent_workbook(
+            raw_payload,
+            args.output,
+            condition_rows=extra_conditions,
+            include_financials=args.include_financials,
+        )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(summary))
+    return 0
+
+
+__all__ = [
+    "BADGE_ADVERSE",
+    "BADGE_DELISTED",
+    "BADGE_EXPANDED",
+    "BADGE_NEUTRAL",
+    "BADGE_OUTSIDE_DOMAIN",
+    "BADGE_PIVOT",
+    "COLOR_BORDER_SUBTLE",
+    "COLOR_BORDER_SUMMARY",
+    "COLOR_CROSS_SHEET_GREEN",
+    "COLOR_FORMULA_BLACK",
+    "COLOR_HEADER_TEXT",
+    "COLOR_HYPERLINK_BLUE",
+    "COLOR_INPUT_BLUE",
+    "COLOR_NAVY_HEADER_BG",
+    "COLOR_SUBSECTION_BG",
+    "COLOR_SUBTITLE",
+    "COLOR_TITLE",
+    "COLOR_WHITE_BG",
+    "COLOR_ZEBRA_BG",
+    "CONTEXT_STRATEGY_REGISTRY",
+    "DELISTED_TICKER_LABEL",
+    "DETERMINISTIC_CREATED_AT",
+    "DOMAIN_BADGES",
+    "DOMAIN_CANONICAL_ROWS",
+    "FMT_BPS_DELTA",
+    "FMT_CURRENCY_M",
+    "FMT_INT",
+    "FMT_ISO_DATE",
+    "FMT_PERCENT",
+    "FMT_TEXT",
+    "FONT_FAMILY",
+    "LISTING_ACTIVE_LABEL",
+    "LISTING_DELISTED_LABEL",
+    "LISTING_STATUS_BADGES",
+    "LISTING_STATUS_CANONICAL_ROWS",
+    "MATRIX_COLS",
+    "OUTCOME_BADGES",
+    "OUTCOME_CANONICAL_ROWS",
+    "STITCH_BADGES",
+    "VERDICT_BADGES",
+    "AnchorScorecardSheet",
+    "BadgeColumn",
+    "BadgePalette",
+    "CellRole",
+    "CohortSummarySheet",
+    "ColumnStrategy",
+    "ConditionScorecardSheet",
+    "ContextSheetStrategy",
+    "DateColumn",
+    "DisclosureWireSheet",
+    "FilingTrailSheet",
+    "FormulaColumn",
+    "HyperlinkColumn",
+    "InstitutionalTheme",
+    "NumericInputColumn",
+    "PrecedentMatrixSheet",
+    "PrecedentWorkbookCompiler",
+    "RenderedCell",
+    "SectorBreakdownSheet",
+    "TextColumn",
+    "TickerColumn",
+    "WorkbookPayload",
+    "WorkbookSheet",
+    "build_arg_parser",
+    "build_hyperlink_formula",
+    "build_precedent_workbook",
+    "clean_optional_str",
+    "compile_precedent_workbook",
+    "compile_precedent_workbook_bytes",
+    "effective_period_basis",
+    "estimate_wrapped_line_count",
+    "estimate_wrapped_row_height",
+    "extract_cik_from_url",
+    "format_clean_ticker",
+    "format_sic_industry",
+    "format_ticker_display",
+    "humanize_label",
+    "main",
+    "normalize_cik",
+    "normalize_workbook_payload",
+    "optional_int",
+    "optional_number",
+    "parse_excel_date",
+    "resolve_listing_status",
+    "resolve_row_cik",
+    "select_context_strategy",
+    "serialize_deterministic_workbook",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

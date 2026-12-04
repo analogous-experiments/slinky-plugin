@@ -1,6 +1,6 @@
 ---
 name: research
-description: Query Slinky's structured knowledge base of 100,000+ historical corporate episodes for cross-industry strategic precedents, T+1 SEC filing catalysts, M&A/capital-structure stress tests, and IC teardowns—defaulting to crisp chat synthesis (`output_mode="chat"`) with opt-in `deep` teardowns or 4-tab `.xlsx` Precedent Matrix workbooks (`output_mode="workbook"`).
+description: Query Slinky's structured knowledge base of 100,000+ historical corporate episodes for cross-industry strategic precedents, T+1 SEC filing catalysts, M&A/capital-structure stress tests, and IC teardowns—defaulting to crisp chat synthesis (`output_mode="chat"`) with opt-in `deep` teardowns or FactSet/Bloomberg-ready 4-tab `.xlsx` Structural Precedent Comps workbooks (`output_mode="workbook"`).
 argument-hint: "[ticker(s), strategic move, deal/structure, sector sweep, or 'this week']"
 ---
 
@@ -8,7 +8,7 @@ Run Slinky precedent research for: $ARGUMENTS
 
 ## 1. Tool Roles & Pipeline Cadence
 
-- **Slinky (`slinky-remote-kb`):** Structured knowledge base of cross-industry historical precedents, company strategic timelines, filing quotes, EDGAR links, and directional pre/post XBRL financials. Prefer Slinky records so cited historical precedents trace to verified filings.
+- **Slinky (`slinky-remote-kb`):** Structured knowledge base of cross-industry historical precedents across active and delisted issuers, company strategic timelines, 10-digit SEC CIKs, episode date windows, filing quotes, EDGAR links, and optional directional pre/post XBRL financials. Prefer Slinky records so cited historical precedents trace to verified filings.
 - **External Tools (Web / EDGAR / Financial Data Connectors, when available):** Useful for `T+0` same-day filings, unread exhibits, live valuation multiples, credit spreads, tax rules, or normalized live GAAP financials (e.g., via Financial Datasets).
 - **Daily Cadence:** Slinky ingests SEC filings (`10-K`, `10-Q`, `8-K`) on a **`T+1` cadence**. Automated news crawlers and `search_company_pages` are paused—use `get_recent_news_situations(date_field="filing", exclude_procedural=True, tech_only=True, ...)` for active `T+1` disclosures (`source_types=["sec"]` for filings only).
 
@@ -20,7 +20,7 @@ Set `output_mode` on `query_arcs_by_predicates`, `query_canonicals_by_predicates
 
 - **`chat` (Default):** 1–3 targeted calls with compact limits (`12` precedents / `15` disclosures). Unpack 1–2 key precedents selectively via `get_arc_details` when quotes or financials add value. Reply inline in crisp prose/tables—**no `.xlsx` or `.docx` files**.
 - **`deep` (Opt-in IC Teardown / Stress Test):** Use when asked for a deep teardown, stress test, or IC memo without requesting a spreadsheet. Batch-unpack **2–4** contrasting precedents via `get_arc_details(arc_ids=[...])` and include Condition Ledger, Negative Mappings, and Counterfactuals.
-- **`workbook` (Opt-in Spreadsheet / Matrix):** Use **only** when the user asks for an Excel workbook, spreadsheet, or matrix export (`output_mode="workbook"` enables `include_matrix_export=True` / `include_wire_export=True`). Batch-unpack **2–4** contrasting precedents, build `<slug>_precedent_comps.xlsx` (§4.1), and pair with a short Executive Cover Note. **Never emit a redundant `.docx` summary** unless `.docx` is explicitly requested.
+- **`workbook` (Opt-in Spreadsheet / Matrix):** Use **only** when the user asks for an Excel workbook, spreadsheet, or matrix export (`output_mode="workbook"` enables `include_matrix_export=True` / `include_wire_export=True`). Batch-unpack **2–4** contrasting precedents, build `<slug>_precedent_comps.xlsx` as a FactSet/Bloomberg/CapIQ-ready structural precedent comps workbook (§4.1; pass `--include-financials` only when the user asks for optional directional KB XBRL figures), and pair with a short Executive Cover Note. **Never emit a redundant `.docx` summary** unless `.docx` is explicitly requested.
 
 ### Workflows
 
@@ -50,23 +50,23 @@ Set `output_mode` on `query_arcs_by_predicates`, `query_canonicals_by_predicates
   - Extract concrete **tailwinds, headwinds, and Negative Mappings** (where a precedent only worked due to a buffer or demand driver the subject lacks) rather than treating outcome tags as proof.
   - For strategy debates and deep memos, evaluate **Counterfactuals** ("road not taken": status quo, staged rollout, alternative financing/sale).
   - Cite only numbers verified in retrieved tool outputs; mark genuine external gaps once with `[needs external source: ...]`.
-- **Unpooled Financial Windows (`FY` vs. `Standalone Q`):** Roughly 27% of tracked issuers report standalone quarters with no annual rows. **Never sum, average, annualize, or compare a standalone quarter (`Q1–Q4`) flow against a full-year (`FY`) flow.** Always compare `FY`-to-`FY` or `Q`-to-`Q`, label periods explicitly (`FY2025 annual` vs. `Q2 2026 standalone quarter`), and treat KB XBRL figures as directional supporting context.
+- **Unpooled Financial Windows (`FY` vs. `Standalone Q`, Optional Directional Context):** Roughly 27% of tracked issuers report standalone quarters with no annual rows, and delisted issuers often lack KB XBRL history. When citing KB XBRL figures or opting into `--include-financials`, **never sum, average, annualize, or compare a standalone quarter (`Q1–Q4`) flow against a full-year (`FY`) flow.** Always compare `FY`-to-`FY` or `Q`-to-`Q`, label periods explicitly (`FY2025 annual` vs. `Q2 2026 standalone quarter`), and frame KB XBRL figures strictly as optional directional context alongside analyst FactSet/Bloomberg/CapIQ terminal feeds.
 - **Ongoing Calibration:** ~84% of tracked SEC initiatives never file formal closure. Use full sample denominators internally to avoid survivorship bias, and present outcome splits naturally only in top-down sweeps or comp memos (*"Across 210 acquisitions studied..."*).
 
 ---
 
 ## 4. Deliverables, `.xlsx` Workbook & Plain-English Rules
 
-### 4.1 Opt-In 4-Tab `.xlsx` Workbook (`output_mode="workbook"`)
-When spreadsheet execution is available and the user asks for an `.xlsx` / matrix (and `precedent_rows` or `wire_rows` is non-empty), generate `<slug>_precedent_comps.xlsx` paired with a concise Executive Cover Note:
-1. **`Cohort Summary`** — Server cohort counts + live Green (`#008000`) cross-sheet `=COUNTIF` / `=AVERAGEIFS` / `MEDIAN` rows strictly separating `Annual Basis (FY)` from `Standalone Quarterly Basis (Q)`.
-2. **`Precedent Matrix`** — `25–50` period-locked rows (tagging delisted legacy CIKs `"DELISTED"`), Blue (`#0000FF`) USD-million & decimal-margin inputs, Black (`#1A1A1A`) same-sheet `bps`-delta formulas, frozen panes + AutoFilter, clickable `=HYPERLINK` EDGAR links, and blank (`None`) cells for missing metrics.
-3. **Strategy Context Tab** — **`Anchor Scorecard`** (Mode B), **`Sector Breakdown`** (Mode C), or **`Disclosure Wire`** (Mode A: `Mapped` vs. `Awaiting Stitch` + precedent depth).
-4. **`SEC Filing Trail`** — Chronological non-procedural milestone filings with clickable `=HYPERLINK` EDGAR links.
+### 4.1 Opt-In 4-Tab `.xlsx` Structural Precedent Comps (`output_mode="workbook"`)
+When spreadsheet execution is available and the user asks for an `.xlsx` / matrix (and `precedent_rows` or `wire_rows` is non-empty), generate `<slug>_precedent_comps.xlsx` as **FactSet/Bloomberg/CapIQ-ready Structural Precedent Comps for Excel** paired with a concise Executive Cover Note (using `skills/research/scripts/build_precedent_workbook.py` when a local Python/`openpyxl` runtime is mounted, or native sheet/range tools in Excel):
+1. **`Cohort Summary`** — Full-cohort outcome counts + live Green (`#008000`) cross-sheet `=COUNTIF` tables for **Loaded Matrix Outcome Mix**, **Listing Status Mix** (`Active` vs. `Delisted / Acquired`), and **Domain Mix** (`Direct Peer` vs. `Outside-Industry`). Optional unpooled `FY` vs. `Standalone Q` KB XBRL trajectory summary is omitted by default and appended only with `--include-financials`.
+2. **`Precedent Matrix`** — `25–50` terminal-joinable structural rows (`A:Q`): clean `Ticker` (blank `None` when delisted/unmapped—never literal `"DELISTED"` so `=FDS`/`=BDH`/`=BDP` formulas never choke), 10-digit zero-padded text `CIK` (`@`), `Listing Status` badge (`Active` | `Delisted / Acquired`), `Company`, `SIC Code`, `Industry (SIC)`, `Domain`, native Excel `YYYY-MM-DD` `Episode Start Date` & `Episode End Date` (directly referenceable in `=BDH(A5&" US Equity", "OPER_MARGIN", H5, I5)` or `=FDS(...)`), `Precedent Case`, `Strategic Play`, `Execution Vehicle`, `Catalyst`, `Outcome` badge, untruncated `Operational Mechanics & Outcome`, `SEC Filings` evidence count, and clickable `=HYPERLINK` `Primary SEC Filing`. Optional directional KB XBRL columns (`R:Z`, with empty-metric `Period Basis` guarded so `=COUNTIF` never inflates denominators) are added only when `--include-financials` is explicitly requested.
+3. **Strategy Context Tab** — **`Condition Scorecard`** (Mode B: crisp `Ticker`/`CIK`/`SIC`/`Domain` subject banner leading directly into the 5-col Precedent Condition Transfer Scorecard; optional KB XBRL snapshot behind `--include-financials`), **`Sector Breakdown`** (Mode C: cross-SIC `=COUNTIFS` outcome mix), or **`Disclosure Wire`** (Mode A: Sheet 1 watchlist triage with 10-digit `CIK`, `Mapped` vs. `Awaiting Stitch`, and precedent depth).
+4. **`SEC Filing Trail`** — Chronological non-procedural milestone filings with clean `Ticker`, 10-digit `CIK`, native `YYYY-MM-DD` `Filing Date`, and clickable `=HYPERLINK` EDGAR links.
 
-- Styling: hidden gridlines (`showGridLines = False`), `#1F3864` navy headers with white bold text, subtle zebra striping, blank-not-zero (`None`) cells.
+- Styling: hidden gridlines (`showGridLines = False`), `#1F3864` navy headers with white bold text, subtle zebra striping, frozen identifier panes + AutoFilter, blank-not-zero (`None`) cells.
 - **Empty-Sweep Guardrail ("Absence is never zero"):** Never emit a blank or dummy `.xlsx` when zero rows match.
-- **Claude in Excel / Excel Add-in:** Populate the same 4 tabs directly in the open workbook using native sheet/range tools.
+- **Claude in Excel / Excel Add-in:** Populate the same 4 structural tabs directly in the open workbook using native sheet/range tools so analysts can immediately layer FactSet, Bloomberg, or CapIQ formulas on top.
 - **Text-only / Chat mode:** Deliver standalone prose within budget without mentioning `.xlsx` files.
 
 ### 4.2 Deliverable Budgets
