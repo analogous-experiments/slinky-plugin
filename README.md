@@ -27,7 +27,7 @@ Bundled via `.mcp.json` (`type: "http"`, `https://mcp.slinky.so/mcp`). All 12 to
 | Tool | Purpose |
 |------|---------|
 | `query_arcs_by_predicates` | Filter precedents by strategic mechanism, execution vehicle, catalyst, intent, or ticker (`output_mode`: `chat` / `workbook` / `deep`, anchor coordinate inheritance, and optional matrix export) |
-| `query_situations_by_predicates` | Evidence-level SEC and news situations across 9 situation kinds and tickers |
+| `query_situations_by_predicates` | Evidence-level SEC and news situations filtered by `keyword`, `strategic_intent`, `situation_kind`, and tickers to verify concrete operational/contractual mechanics |
 | `query_canonicals_by_predicates` | Supporting cohort index of recurring structural patterns ranked by matching case count |
 | `list_predicate_vocabulary` | Enumerate active `v3` controlled filter vocabularies and aliases |
 | `arc_finder` | Natural-language search for raw strategic situations (`action` + `motivation`) with server-side query framing and relevance-ring ranking |
@@ -43,7 +43,7 @@ Bundled via `.mcp.json` (`type: "http"`, `https://mcp.slinky.so/mcp`). All 12 to
 
 ### `/slinky:research` Skill
 
-[`skills/research/SKILL.md`](skills/research/SKILL.md) routes three analyst workflows—**`T+1` watchlist triage** (with round-robin per-ticker allocation and explicit `truncated` / `per_ticker_counts` metadata), **company/deal stress tests** (via a 2-step Query-Entry Cascade: copying matching anchor episode coordinates into `query_arcs_by_predicates`, or routing un-stitched/`T+0`/hypothetical moves through `arc_finder`), and **cross-industry pattern sweeps**—with depth routing:
+[`skills/research/SKILL.md`](skills/research/SKILL.md) routes three analyst workflows—**`T+1` watchlist triage** (with round-robin per-ticker allocation and explicit `truncated` / `per_ticker_counts` metadata), **company/deal stress tests** (via a 2-step Query-Entry Cascade: copying matching anchor episode coordinates into `query_arcs_by_predicates`, or routing un-stitched/`T+0`/hypothetical moves through `arc_finder`, paired with `query_situations_by_predicates` for concrete operational evidence), and **cross-industry pattern sweeps**—with depth routing:
 
 - **`chat` (default):** Fast inline prose and compact tables (no `.xlsx` or `.docx`).
 - **`deep` (opt-in):** Unpacks 2–4 contrasting precedents for a Condition Ledger, Negative Mappings, and Counterfactuals.

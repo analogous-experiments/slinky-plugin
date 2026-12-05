@@ -1235,3 +1235,271 @@ def test_skill_and_readme_anthropic_compliance_and_doc_sync() -> None:
     assert "2-step Query-Entry Cascade" in readme_text
     assert "(shifted)" in readme_text
     assert "`S:AA`" in readme_text
+
+
+# ── 7. Client-Side Dedup Guard, Summary Reconciliation & SKILL Schema ────────
+
+
+def test_client_side_self_precedent_and_duplicate_company_dedup_guard() -> None:
+    # Reproduces Sylebra bugs: anchor self-precedent (PCT) + duplicate company split records (ERII)
+    payload: dict[str, Any] = {
+        "matrix_export": {
+            "cohort_header": {
+                "title": "PCT — FOAK Scale-Up Precedent Matrix",
+                "total_matching_arcs": 140,
+                "concluded_outcomes": 35,
+                "ongoing_breakdown": {
+                    "total_ongoing": 105,
+                    "active_recent_lt_365d": 42,
+                    "stale_dormant_gt_365d": 63,
+                },
+                # Loaded-subset counts equal raw_precedent_count (6) before dedup trims to 3
+                "episode_state_counts": {
+                    "Active (<12m)": 4,
+                    "Dormant (>12m)": 1,
+                    "Reversed / Unwound": 1,
+                },
+                "domain_counts": {
+                    "same": 3,
+                    "cross": 3,
+                },
+            },
+            "anchor_context": {
+                "ticker": "PCT",
+                "cik": "0001830033",
+                "company": "PureCycle Technologies, Inc.",
+                "company_id": "cid-pct",
+                "sic_code": "2821",
+                "sic_industry": "Plastics Materials & Resins",
+            },
+            "precedent_rows": [
+                {
+                    "arc_id": 1001,
+                    "ticker": "PCT",
+                    "clean_ticker": "PCT",
+                    "cik": "0001830033",
+                    "company": "PureCycle Technologies, Inc.",
+                    "domain_label": "Direct Peer",
+                    "start_date": "2022-03-01",
+                    "end_date": "2026-02-01",
+                    "case_label": "Ironton Plant Commissioning",
+                    "episode_state": "Active (<12m)",
+                },
+                {
+                    "arc_id": 1002,
+                    "ticker": "ERII",
+                    "clean_ticker": "ERII",
+                    "cik": "0001421517",
+                    "company_id": "cid-erii-sec",
+                    "company": "Energy Recovery, Inc.",
+                    "domain_label": "Outside-Industry",
+                    "start_date": "2022-05-01",
+                    "end_date": "2026-01-15",
+                    "case_label": "CO2 Refrigeration Pressure Exchanger",
+                    "episode_state": "Active (<12m)",
+                },
+                {
+                    "arc_id": 1003,
+                    "ticker": "ERII",
+                    "clean_ticker": "ERII",
+                    "cik": None,  # Split entity record lacking CIK + slightly different legal suffix
+                    "company_id": "cid-erii-news",
+                    "company": "Energy Recovery Inc",
+                    "domain_label": "Outside-Industry",
+                    "start_date": "2023-01-10",
+                    "end_date": "2025-12-01",
+                    "case_label": "Water Desalination Expansion",
+                    "episode_state": "Active (<12m)",
+                },
+                {
+                    "arc_id": 1004,
+                    "ticker": "ENVA",
+                    "clean_ticker": None,
+                    "is_defunct": True,
+                    "cik": "0001850001",
+                    "listing_status": "Delisted / Acquired",
+                    "company": "Enviva Inc.",
+                    "domain_label": "Outside-Industry",
+                    "start_date": "2021-01-01",
+                    "end_date": "2024-03-12",
+                    "case_label": "Wood Pellet Plant Bond Restructuring",
+                    "episode_state": "Reversed / Unwound",
+                },
+                {
+                    "arc_id": 1005,
+                    "ticker": "DNMR",
+                    "clean_ticker": None,
+                    "is_defunct": True,
+                    "cik": "0001790002",
+                    "listing_status": "Delisted / Acquired",
+                    "company": "Danimer Scientific, Inc.",
+                    "domain_label": "Direct Peer",
+                    "start_date": "2021-04-01",
+                    "end_date": "2024-11-01",
+                    "case_label": "PHA Biopolymer Ramp",
+                    "episode_state": "Dormant (>12m)",
+                },
+                {
+                    "arc_id": 1006,
+                    "ticker": None,
+                    "clean_ticker": None,
+                    "is_defunct": True,
+                    "cik": "0001850001",  # Duplicate delisted row sharing Enviva's CIK
+                    "listing_status": "Delisted / Acquired",
+                    "company": "Enviva Partners LP",
+                    "domain_label": "Outside-Industry",
+                    "start_date": "2020-01-01",
+                    "end_date": "2023-06-01",
+                    "case_label": "Earlier Biomass Capacity Build",
+                    "episode_state": "Active (<12m)",
+                },
+            ],
+            "filing_trail_rows": [
+                {
+                    "arc_id": 1001,
+                    "ticker": "PCT",
+                    "cik": "0001830033",
+                    "company": "PureCycle Technologies, Inc.",
+                    "filing_date": "2026-02-01",
+                    "form_and_section": "10-K | Item 7",
+                    "action": "Self-precedent filing that must be dropped.",
+                },
+                {
+                    "arc_id": 1002,
+                    "ticker": "ERII",
+                    "cik": "0001421517",
+                    "company": "Energy Recovery, Inc.",
+                    "filing_date": "2026-01-15",
+                    "form_and_section": "10-K | Item 7",
+                    "action": "Retained Energy Recovery primary arc filing.",
+                },
+                {
+                    "arc_id": 1003,
+                    "ticker": "ERII",
+                    "cik": "0001421517",
+                    "company": "Energy Recovery Inc",
+                    "filing_date": "2025-12-01",
+                    "form_and_section": "10-Q | Item 2",
+                    "action": "Dropped duplicate company arc filing.",
+                },
+            ],
+        }
+    }
+
+    wb = bpw.compile_precedent_workbook(payload)
+    pm = wb["Precedent Matrix"]
+    # Only 3 unique non-anchor companies survive: ERII (1002), Enviva (1004), Danimer (1005)
+    assert pm.max_row == 7  # Header row 4 + rows 5..7
+    companies = [pm[f"D{r}"].value for r in range(5, pm.max_row + 1)]
+    assert companies == ["Energy Recovery, Inc.", "Enviva Inc.", "Danimer Scientific, Inc."]
+    assert pm["A5"].value == "ERII"
+    assert pm["A6"].value is None
+    assert pm["A7"].value is None
+
+    # Dropped arc_id rows (PCT 1001 and duplicate ERII 1003) are filtered from SEC Filing Trail
+    ft = wb["SEC Filing Trail"]
+    assert ft.max_row == 5
+    assert ft["A5"].value == "ERII"
+
+    # Formulas reflect exact filtered range ($5:$7), and loaded-subset counts do NOT flip to Full Cohort
+    cs = wb["Cohort Summary"]
+    assert cs["B13"].value == '=COUNTIF(\'Precedent Matrix\'!$N$5:$N$7, "Active (<12m)")'
+    assert cs["D12"].value == "Factual Definition"
+    assert cs["D28"].value == "Structural Analog Scope"
+    sc = wb["Condition Scorecard"]
+    assert sc["D6"].value == "=COUNTA('Precedent Matrix'!$D$5:$D$7)"
+
+    # Explicit single-company multi-arc timeline (anchor_context=None) keeps distinct arc_id episodes
+    single_company_wb = bpw.compile_precedent_workbook(
+        {
+            "anchor_context": None,
+            "precedent_rows": [
+                {
+                    "arc_id": 2001,
+                    "ticker": "CTXS",
+                    "clean_ticker": None,
+                    "is_defunct": True,
+                    "cik": "0000877890",
+                    "company": "Citrix Systems, Inc.",
+                    "start_date": "2018-01-01",
+                    "end_date": "2020-06-01",
+                    "case_label": "Cloud Migration Shift",
+                    "episode_state": "Dormant (>12m)",
+                },
+                {
+                    "arc_id": 2002,
+                    "ticker": "CTXS",
+                    "clean_ticker": None,
+                    "is_defunct": True,
+                    "cik": "0000877890",
+                    "company": "Citrix Systems, Inc.",
+                    "start_date": "2021-01-01",
+                    "end_date": "2022-09-30",
+                    "case_label": "Take-Private Transaction",
+                    "episode_state": "Merged / Acquired",
+                },
+            ],
+        }
+    )
+    assert single_company_wb["Precedent Matrix"].max_row == 6  # Both distinct CTXS arcs retained
+
+
+def test_cohort_summary_reconciles_ongoing_breakdown_and_episode_states() -> None:
+    # 1. Raw Ongoing resolution breakdown vs Episode State Mix uses non-contradictory labels
+    unreconciled_wb = bpw.compile_precedent_workbook(_sample_anchor_payload(include_state_counts=True))
+    cs_raw = unreconciled_wb["Cohort Summary"]
+    assert cs_raw["A7"].value == "Ongoing — Recent Filing (<12m)"
+    assert cs_raw["A8"].value == "Ongoing — Dormant (>12m)"
+    assert "pre-reversal / 8-K split" in str(cs_raw["D7"].value)
+    assert "pre-reversal / 8-K split" in str(cs_raw["D8"].value)
+    assert [cs_raw[f"B{r}"].value for r in (6, 7, 8, 9)] == [140, 42, 63, 35]
+
+    # 2. Reconciled ongoing_breakdown matching episode_state_counts aligns labels cleanly
+    reconciled_payload = _sample_anchor_payload(include_state_counts=True)
+    reconciled_payload["matrix_export"]["cohort_header"]["ongoing_breakdown"] = {
+        "total_ongoing": 87,
+        "active_recent_lt_365d": 42,
+        "stale_dormant_gt_365d": 45,
+    }
+    reconciled_payload["matrix_export"]["cohort_header"]["concluded_outcomes"] = 53
+    reconciled_wb = bpw.compile_precedent_workbook(reconciled_payload)
+    cs_rec = reconciled_wb["Cohort Summary"]
+    assert cs_rec["A7"].value == "Active (<12m) — Unreversed Ongoing"
+    assert cs_rec["A8"].value == "Dormant (>12m) — Unreversed Ongoing"
+    assert cs_rec["A9"].value == "Reversed, 8-K & Closure Transitions"
+    assert "reconciled below" in str(cs_rec["D7"].value)
+    assert "reconciled below" in str(cs_rec["D8"].value)
+    assert [cs_rec[f"B{r}"].value for r in (6, 7, 8, 9)] == [140, 42, 45, 53]
+    assert [cs_rec[f"D{r}"].value for r in range(13, 19)] == [42, 45, 19, 12, 8, 14]
+
+
+def test_skill_md_arc_finder_schema_and_situation_evidence_triggers() -> None:
+    skill_text = SKILL_MD_PATH.read_text(encoding="utf-8")
+
+    # SKILL.md must NEVER tell Claude to pass anchor_ticker to arc_finder(...)
+    arc_finder_calls = re.findall(r"arc_finder\([^)]*\)", skill_text)
+    assert arc_finder_calls, "Expected explicit arc_finder(...) examples in SKILL.md"
+    for call in arc_finder_calls:
+        assert "anchor_ticker" not in call, (
+            f"Unexposed anchor_ticker parameter must not appear inside {call!r}"
+        )
+
+    assert "never** passing `anchor_ticker`" in skill_text or "never passing `anchor_ticker`" in skill_text
+    assert "target_industry" in skill_text
+    assert "filter_industries" in skill_text
+    assert "query_arcs_by_predicates" in skill_text
+    assert "get_company_history" in skill_text
+
+    # Concrete triggers & examples pairing query_situations_by_predicates for operational evidence
+    assert "query_situations_by_predicates(keyword=" in skill_text
+    assert "strategic_intent=" in skill_text
+    assert "situation_kind=" in skill_text
+    for expected_example in (
+        "covenant waiver",
+        "take-or-pay",
+        "commissioning delay",
+        "distributor destocking",
+    ):
+        assert expected_example in skill_text, (
+            f"Missing operational evidence example {expected_example!r} in SKILL.md"
+        )

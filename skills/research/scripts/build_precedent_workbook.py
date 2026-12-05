@@ -135,6 +135,11 @@ _PLAIN_CIK_RE = re.compile(r"^(?:CIK\s*)?0*(\d{1,10})$", re.IGNORECASE)
 _NON_TICKER_SENTINELS: frozenset[str] = frozenset(
     {"DELISTED", "NONE", "NULL", "N/A", "NA", "UNKNOWN", "-", "--"}
 )
+_COMPANY_LEGAL_SUFFIX_RE = re.compile(
+    r"(?:[,\s]+(?:inc\.?|incorporated|corp\.?|corporation|llc|l\.l\.c\.?|"
+    r"lp|l\.p\.?|ltd\.?|limited|plc|co\.?))+$",
+    re.IGNORECASE,
+)
 
 LISTING_ACTIVE_LABEL = "Active"
 LISTING_DELISTED_LABEL = "Delisted / Acquired"
@@ -965,6 +970,155 @@ def lookup_case_insensitive_count(
     return 0 if has_cohort_pool else None
 
 
+def _normalize_company_name(value: Any) -> str | None:
+    """Normalize a company name for defensive client-side deduplication."""
+    text = clean_optional_str(value)
+    if text is None:
+        return None
+    stripped = _COMPANY_LEGAL_SUFFIX_RE.sub("", text).strip()
+    normalized = re.sub(r"[^a-z0-9]+", " ", stripped.lower()).strip()
+    return normalized or re.sub(r"[^a-z0-9]+", " ", text.lower()).strip() or text.lower()
+
+
+def _raw_non_sentinel_ticker(row: Mapping[str, Any]) -> str | None:
+    """Extract uppercased non-sentinel ticker from ``clean_ticker`` or ``ticker``."""
+    for key in ("clean_ticker", "ticker"):
+        candidate = clean_optional_str(row.get(key))
+        if candidate is not None and candidate.upper() not in _NON_TICKER_SENTINELS:
+            return candidate.upper()
+    return None
+
+
+def _is_self_precedent_row(
+    row: Mapping[str, Any],
+    anchor_context: Mapping[str, Any] | None,
+) -> bool:
+    """Return ``True`` when a precedent row matches the subject ``anchor_context``."""
+    if not anchor_context:
+        return False
+
+    anchor_cik = resolve_row_cik(anchor_context)
+    row_cik = resolve_row_cik(row)
+    if anchor_cik is not None and row_cik is not None and row_cik == anchor_cik:
+        return True
+
+    anchor_company_id = clean_optional_str(anchor_context.get("company_id"))
+    row_company_id = clean_optional_str(row.get("company_id"))
+    if (
+        anchor_company_id is not None
+        and row_company_id is not None
+        and row_company_id.lower() == anchor_company_id.lower()
+    ):
+        return True
+
+    distinct_ciks = (
+        anchor_cik is not None and row_cik is not None and anchor_cik != row_cik
+    )
+    if distinct_ciks:
+        return False
+
+    anchor_ticker = _raw_non_sentinel_ticker(anchor_context)
+    row_ticker = _raw_non_sentinel_ticker(row)
+    if anchor_ticker is not None and row_ticker is not None and row_ticker == anchor_ticker:
+        return True
+
+    anchor_name = _normalize_company_name(anchor_context.get("company"))
+    row_name = _normalize_company_name(row.get("company"))
+    return anchor_name is not None and row_name is not None and row_name == anchor_name
+
+
+def _company_dedup_identity(row: Mapping[str, Any]) -> str | None:
+    """Return a canonical company identity key for checking single-company timeline mode."""
+    cik = resolve_row_cik(row)
+    if cik is not None:
+        return f"cik:{cik}"
+    cid = clean_optional_str(row.get("company_id"))
+    if cid is not None:
+        return f"cid:{cid.lower()}"
+    if not _is_row_delisted(row):
+        ticker = _raw_non_sentinel_ticker(row)
+        if ticker is not None:
+            return f"tkr:{ticker}"
+    name = _normalize_company_name(row.get("company"))
+    return f"name:{name}" if name is not None else None
+
+
+def _dedup_precedent_rows(
+    precedent_rows: Sequence[Mapping[str, Any]],
+    anchor_context: Mapping[str, Any] | None,
+) -> tuple[tuple[Mapping[str, Any], ...], frozenset[Any]]:
+    """Filter self-precedent and duplicate company rows while preserving rank order.
+
+    When ``anchor_context`` is ``None`` and every row shares the same single company
+    identity (e.g., an explicit single-issuer ``company_tickers=["CTXS"]`` timeline),
+    multiple distinct ``arc_id`` episodes for that issuer are preserved while still
+    deduplicating identical ``arc_id`` rows.
+    """
+    non_anchor_rows = [
+        row for row in precedent_rows if not _is_self_precedent_row(row, anchor_context)
+    ]
+    distinct_companies = {
+        ident for ident in (_company_dedup_identity(r) for r in non_anchor_rows) if ident is not None
+    }
+    single_company_timeline = anchor_context is None and len(distinct_companies) <= 1
+
+    kept: list[Mapping[str, Any]] = []
+    dropped_arc_ids: set[Any] = {
+        row.get("arc_id")
+        for row in precedent_rows
+        if row.get("arc_id") is not None and _is_self_precedent_row(row, anchor_context)
+    }
+    seen_arc_ids: set[Any] = set()
+    seen_ciks: set[str] = set()
+    seen_company_ids: set[str] = set()
+    seen_tickers: dict[str, str | None] = {}
+    seen_names: dict[str, str | None] = {}
+
+    for row in non_anchor_rows:
+        arc_id = row.get("arc_id")
+        row_cik = resolve_row_cik(row)
+        raw_cid = clean_optional_str(row.get("company_id"))
+        row_company_id = raw_cid.lower() if raw_cid is not None else None
+        row_ticker = None if _is_row_delisted(row) else _raw_non_sentinel_ticker(row)
+        row_name = _normalize_company_name(row.get("company"))
+
+        is_dup = False
+        if arc_id is not None and arc_id in seen_arc_ids:
+            is_dup = True
+        elif not single_company_timeline:
+            if row_cik is not None and row_cik in seen_ciks:
+                is_dup = True
+            elif row_company_id is not None and row_company_id in seen_company_ids:
+                is_dup = True
+            elif row_ticker is not None and row_ticker in seen_tickers:
+                prior_cik = seen_tickers[row_ticker]
+                if prior_cik is None or row_cik is None or prior_cik == row_cik:
+                    is_dup = True
+            elif row_name is not None and row_name in seen_names:
+                prior_cik = seen_names[row_name]
+                if prior_cik is None or row_cik is None or prior_cik == row_cik:
+                    is_dup = True
+
+        if is_dup:
+            if arc_id is not None:
+                dropped_arc_ids.add(arc_id)
+            continue
+
+        kept.append(row)
+        if arc_id is not None:
+            seen_arc_ids.add(arc_id)
+        if row_cik is not None:
+            seen_ciks.add(row_cik)
+        if row_company_id is not None:
+            seen_company_ids.add(row_company_id)
+        if row_ticker is not None and row_ticker not in seen_tickers:
+            seen_tickers[row_ticker] = row_cik
+        if row_name is not None and row_name not in seen_names:
+            seen_names[row_name] = row_cik
+
+    return tuple(kept), frozenset(dropped_arc_ids)
+
+
 # ── Normalized Immutable Payload Model ───────────────────────────────────────
 
 
@@ -985,6 +1139,7 @@ class WorkbookPayload:
     delisted_arc_ids: frozenset[Any] = frozenset()
     delisted_ciks: frozenset[str] = frozenset()
     reference_date: date = DETERMINISTIC_CREATED_AT.date()
+    raw_precedent_count: int | None = None
 
     @property
     def matrix_last_row(self) -> int:
@@ -1150,16 +1305,10 @@ def normalize_workbook_payload(
         nested_export if isinstance(nested_export, Mapping) else raw_payload
     )
 
-    precedent_rows = _coerce_dict_list(matrix_block.get("precedent_rows"))
+    raw_precedent_rows = _coerce_dict_list(matrix_block.get("precedent_rows"))
     wire_rows = _coerce_dict_list(matrix_block.get("wire_rows")) or _coerce_dict_list(
         raw_payload.get("wire_rows")
     )
-
-    if not precedent_rows and not wire_rows:
-        raise ValueError(
-            "Refusing to build an empty Precedent Workbook: both precedent_rows and "
-            "wire_rows are empty (absence is never zero)."
-        )
 
     raw_header = matrix_block.get("cohort_header")
     fallback_summary = raw_payload.get("cohort_summary")
@@ -1174,9 +1323,25 @@ def normalize_workbook_payload(
         raw_anchor = raw_payload.get("anchor_context")
     anchor_context = raw_anchor if isinstance(raw_anchor, Mapping) and bool(raw_anchor) else None
 
-    filing_trail_rows = _coerce_dict_list(
+    precedent_rows, dropped_arc_ids = _dedup_precedent_rows(raw_precedent_rows, anchor_context)
+
+    if not precedent_rows and not wire_rows:
+        raise ValueError(
+            "Refusing to build an empty Precedent Workbook: both precedent_rows and "
+            "wire_rows are empty (absence is never zero)."
+        )
+
+    raw_trail_rows = _coerce_dict_list(
         matrix_block.get("filing_trail_rows")
     ) or _coerce_dict_list(raw_payload.get("filing_trail_rows"))
+    if dropped_arc_ids:
+        filing_trail_rows = tuple(
+            row
+            for row in raw_trail_rows
+            if row.get("arc_id") is None or row.get("arc_id") not in dropped_arc_ids
+        )
+    else:
+        filing_trail_rows = raw_trail_rows
 
     resolved_conditions = _extract_condition_rows(raw_payload, matrix_block, condition_rows)
     domain_counts = _extract_domain_counts(raw_payload, cohort_header)
@@ -1187,6 +1352,31 @@ def normalize_workbook_payload(
     reference_date = _resolve_reference_date(
         cohort_header, precedent_rows, filing_trail_rows, wire_rows
     )
+
+    raw_precedent_count = len(raw_precedent_rows)
+    total_matching = optional_int(cohort_header.get("total_matching_arcs"))
+    if (
+        len(precedent_rows) < raw_precedent_count
+        and episode_state_counts
+        and total_matching is not None
+        and total_matching <= raw_precedent_count
+    ):
+        state_sum = sum(
+            lookup_case_insensitive_count(
+                episode_state_counts,
+                (state_label, *aliases),
+                has_cohort_pool=True,
+            )
+            or 0
+            for state_label, aliases, _desc in EPISODE_STATE_CANONICAL_ROWS
+        )
+        if state_sum <= raw_precedent_count:
+            recounted: dict[str, int] = {}
+            for prow in precedent_rows:
+                state = resolve_episode_state(prow, reference_date=reference_date)
+                if state is not None:
+                    recounted[state] = recounted.get(state, 0) + 1
+            episode_state_counts = recounted
 
     return WorkbookPayload(
         cohort_header=cohort_header,
@@ -1202,6 +1392,7 @@ def normalize_workbook_payload(
         delisted_arc_ids=delisted_arc_ids,
         delisted_ciks=delisted_ciks,
         reference_date=reference_date,
+        raw_precedent_count=raw_precedent_count,
     )
 
 
@@ -2093,6 +2284,38 @@ class CohortSummarySheet(WorkbookSheet):
 
         return ws
 
+    @staticmethod
+    def _resolve_episode_state_pool(
+        payload: WorkbookPayload,
+    ) -> tuple[dict[str, int], bool]:
+        total_matching = optional_int(payload.cohort_header.get("total_matching_arcs"))
+        loaded_count = len(payload.precedent_rows)
+        raw_loaded_count = max(loaded_count, payload.raw_precedent_count or loaded_count)
+        deduped_state_counts: dict[str, int] = (
+            {
+                state_label: lookup_case_insensitive_count(
+                    payload.episode_state_counts,
+                    (state_label, *aliases),
+                    has_cohort_pool=True,
+                )
+                or 0
+                for state_label, aliases, _desc in EPISODE_STATE_CANONICAL_ROWS
+            }
+            if payload.episode_state_counts
+            else {}
+        )
+        state_counts_total = sum(deduped_state_counts.values())
+        has_state_pool = (
+            bool(payload.episode_state_counts)
+            and state_counts_total > 0
+            and (
+                total_matching is None
+                or total_matching <= raw_loaded_count
+                or state_counts_total > raw_loaded_count
+            )
+        )
+        return deduped_state_counts, has_state_pool
+
     def _render_pool_denominator_block(
         self,
         ws: Worksheet,
@@ -2113,6 +2336,53 @@ class CohortSummarySheet(WorkbookSheet):
         dormant_ongoing = optional_int(
             ongoing_map.get("stale_dormant_gt_365d", ongoing_map.get("dormant_ongoing"))
         )
+
+        deduped_state_counts, has_state_pool = self._resolve_episode_state_pool(payload)
+        state_total = sum(deduped_state_counts.values())
+        is_reconciled = (
+            has_state_pool
+            and active_ongoing is not None
+            and dormant_ongoing is not None
+            and total_cases is not None
+            and total_cases == state_total
+            and active_ongoing == deduped_state_counts.get(EPISODE_STATE_ACTIVE)
+            and dormant_ongoing == deduped_state_counts.get(EPISODE_STATE_DORMANT)
+        )
+        if is_reconciled:
+            active_label = "Active (<12m) — Unreversed Ongoing"
+            active_note = (
+                "Ongoing (<12m) cases without reversal or 8-K escalation (reconciled below)"
+            )
+            dormant_label = "Dormant (>12m) — Unreversed Ongoing"
+            dormant_note = (
+                "Ongoing (>12m) cases without reversal or 8-K escalation (reconciled below)"
+            )
+            terminal_only = deduped_state_counts.get(
+                EPISODE_STATE_MERGED, 0
+            ) + deduped_state_counts.get(EPISODE_STATE_WINDDOWN, 0)
+            if concluded_cases is not None and concluded_cases > terminal_only:
+                closure_label = "Reversed, 8-K & Closure Transitions"
+                closure_note = (
+                    "Episodes with documented reversals, 8-K events, or formal closure filings"
+                )
+            else:
+                closure_label = "Documented Closures / Transitions"
+                closure_note = (
+                    "Episodes with formal corporate transition, merger, unwind, or closure filings"
+                )
+        else:
+            active_label = "Ongoing — Recent Filing (<12m)"
+            active_note = (
+                "Unconcluded ('Ongoing') SEC cases <12m since filing (pre-reversal / 8-K split)"
+            )
+            dormant_label = "Ongoing — Dormant (>12m)"
+            dormant_note = (
+                "Unconcluded ('Ongoing') SEC cases >12m since filing (pre-reversal / 8-K split)"
+            )
+            closure_label = "Documented Closures / Transitions"
+            closure_note = (
+                "Episodes with formal corporate transition, merger, unwind, or closure filings"
+            )
 
         header_row = start_row + 1
         first_data_row = start_row + 2
@@ -2145,22 +2415,22 @@ class CohortSummarySheet(WorkbookSheet):
                 "All confirmed historical SEC precedent episodes matching the query criteria",
             ),
             (
-                "Active Recent (<12m)",
+                active_label,
                 active_ongoing,
                 f'=IF(AND(ISNUMBER(B{first_data_row + 1}),{total_ref}>0),B{first_data_row + 1}/{total_ref},"")',
-                "Ongoing episodes with material SEC disclosure activity within 12 months",
+                active_note,
             ),
             (
-                "Dormant (>12m)",
+                dormant_label,
                 dormant_ongoing,
                 f'=IF(AND(ISNUMBER(B{first_data_row + 2}),{total_ref}>0),B{first_data_row + 2}/{total_ref},"")',
-                "Episodes without subsequent SEC update for more than 12 months",
+                dormant_note,
             ),
             (
-                "Documented Closures / Transitions",
+                closure_label,
                 concluded_cases,
                 f'=IF(AND(ISNUMBER(B{first_data_row + 3}),{total_ref}>0),B{first_data_row + 3}/{total_ref},"")',
-                "Episodes with formal corporate transition, merger, unwind, or closure filings",
+                closure_note,
             ),
         )
 
@@ -2238,31 +2508,7 @@ class CohortSummarySheet(WorkbookSheet):
     ) -> tuple[int, int]:
         last = payload.matrix_last_row
         state_col = MATRIX_COLS["episode_state"]
-        total_matching = optional_int(payload.cohort_header.get("total_matching_arcs"))
-        loaded_count = len(payload.precedent_rows)
-        deduped_state_counts: dict[str, int] = (
-            {
-                state_label: lookup_case_insensitive_count(
-                    payload.episode_state_counts,
-                    (state_label, *aliases),
-                    has_cohort_pool=True,
-                )
-                or 0
-                for state_label, aliases, _desc in EPISODE_STATE_CANONICAL_ROWS
-            }
-            if payload.episode_state_counts
-            else {}
-        )
-        state_counts_total = sum(deduped_state_counts.values())
-        has_state_pool = (
-            bool(payload.episode_state_counts)
-            and state_counts_total > 0
-            and (
-                total_matching is None
-                or total_matching <= loaded_count
-                or state_counts_total > loaded_count
-            )
-        )
+        deduped_state_counts, has_state_pool = self._resolve_episode_state_pool(payload)
         header_row = start_row + 1
         first_data_row = start_row + 2
         total_row = first_data_row + len(EPISODE_STATE_CANONICAL_ROWS)
@@ -2601,6 +2847,7 @@ class CohortSummarySheet(WorkbookSheet):
         total_row = first_data_row + len(DOMAIN_CANONICAL_ROWS)
         total_matching = optional_int(payload.cohort_header.get("total_matching_arcs"))
         loaded_count = len(payload.precedent_rows)
+        raw_loaded_count = max(loaded_count, payload.raw_precedent_count or loaded_count)
         deduped_domain_counts: dict[str, int] = (
             {
                 domain_label: lookup_case_insensitive_count(
@@ -2620,8 +2867,8 @@ class CohortSummarySheet(WorkbookSheet):
             and domain_counts_total > 0
             and (
                 total_matching is None
-                or total_matching <= loaded_count
-                or domain_counts_total > loaded_count
+                or total_matching <= raw_loaded_count
+                or domain_counts_total > raw_loaded_count
             )
         )
 
