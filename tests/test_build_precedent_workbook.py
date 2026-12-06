@@ -411,7 +411,8 @@ def test_ping_pong_trajectory_compression_and_reversal_guarantee() -> None:
     collapsed = bpw.compress_trajectory_sequence(raw_chain)
     assert collapsed is not None
     assert collapsed.count("→") <= 2
-    assert "(reversed)" in collapsed.lower()
+    assert "(contracted)" in collapsed.lower()
+    assert "(reversed)" not in collapsed.lower()
 
     row_with_reversal = {
         "trajectory_shape": "Expansion → Defensive",
@@ -1265,7 +1266,7 @@ def test_skill_and_readme_anthropic_compliance_and_doc_sync() -> None:
     assert "Trajectory & Milestones" in skill_text
     assert "Anchor Structural Profile" in skill_text
     assert "Small-Scale Analogue" in skill_text
-    assert "2-step Query-Entry Cascade" in skill_text
+    assert "Turbopuffer" in skill_text
     assert "arc_finder" in skill_text
     assert "inherited_anchor_coordinates" in skill_text
     assert "per_ticker_counts" in skill_text
@@ -1277,7 +1278,7 @@ def test_skill_and_readme_anthropic_compliance_and_doc_sync() -> None:
     assert "Episode State" in readme_text
     assert "Trajectory & Milestones" in readme_text
     assert "Small-Scale Analogue" in readme_text
-    assert "2-step Query-Entry Cascade" in readme_text
+    assert "Turbopuffer" in readme_text
     assert "(shifted)" in readme_text
     assert "`S:AA`" in readme_text
 
@@ -1544,7 +1545,354 @@ def test_skill_md_arc_finder_schema_and_situation_evidence_triggers() -> None:
         "take-or-pay",
         "commissioning delay",
         "distributor destocking",
+        "363 sale",
+        "contract manufacturing",
     ):
         assert expected_example in skill_text, (
             f"Missing operational evidence example {expected_example!r} in SKILL.md"
         )
+
+    # Turbopuffer-first primary discovery & guardrails (never coarse-enum Step 1)
+    assert "Copy that episode's returned `(mechanism, execution_vehicle, catalyst)` coordinates straight into `query_arcs_by_predicates`" not in skill_text
+    assert "primary discovery engine" in skill_text.lower()
+    assert "omitted_arc_ids" in skill_text
+    assert "missing_arc_ids" in skill_text
+    assert "limit=36" in skill_text
+    assert "disclosure_freshness" in skill_text
+    assert "historical_restatement" in skill_text
+    assert "event_timeline" in skill_text
+    assert "2–3" in skill_text or "2-3" in skill_text
+    assert "event date" in skill_text.lower() and "filing date" in skill_text.lower()
+
+
+# ── 8. Domain Parity Repro & Curated arc_finder + get_arc_details Compilation ─
+
+
+def test_pct_domain_parity_14_outside_industry_never_claims_6_direct_peers() -> None:
+    """Reproduce live PCT bug: 14 Outside-Industry rows vs 6 Direct Peers in Cohort Summary."""
+    rows_14 = [
+        {
+            "arc_id": 5000 + i,
+            "ticker": f"OUT{i:02d}",
+            "clean_ticker": f"OUT{i:02d}",
+            "cik": f"{1800000 + i:010d}",
+            "listing_status": "Active",
+            "company": f"Outside Peer {i} Corp.",
+            "sic_code": "1311",
+            "sic_industry": "Crude Petroleum & Natural Gas",
+            "domain_label": "Outside-Industry",
+            "match_domain": "cross",
+            "start_date": "2022-01-01",
+            "end_date": "2025-11-01",
+            "case_label": f"Capital Expansion Case {i}",
+            "episode_state": "Active (<12m)",
+        }
+        for i in range(14)
+    ]
+
+    # Case A: total_matching_arcs == 14 (equal to loaded count) with stale domain_counts claiming 6 same
+    payload_equal_pool: dict[str, Any] = {
+        "matrix_export": {
+            "cohort_header": {
+                "title": "PCT — FOAK Scale-Up Precedent Matrix",
+                "total_matching_arcs": 14,
+                "concluded_outcomes": 4,
+                "domain_counts": {"same": 6, "cross": 8, "small_scale": 0, "unknown": 0},
+            },
+            "anchor_context": {
+                "ticker": "PCT",
+                "cik": "0001830033",
+                "company": "PureCycle Technologies, Inc.",
+                "sic_code": "2821",
+                "sic_industry": "Plastics Materials & Resins",
+            },
+            "precedent_rows": rows_14,
+        }
+    }
+    wb_equal = bpw.compile_precedent_workbook(payload_equal_pool)
+    cs_equal = wb_equal["Cohort Summary"]
+    # Column D must NEVER claim 6 Direct Peers when all 14 cases are Outside-Industry
+    if cs_equal["D28"].value == "Full Cohort Cases":
+        assert cs_equal["D29"].value == 0
+        assert cs_equal["D30"].value == 14
+    else:
+        assert cs_equal["D28"].value == "Structural Analog Scope"
+
+    # Case B: total_matching_arcs == 40 (> loaded) but stale domain_counts violates subset invariant
+    # (14 loaded Outside-Industry > 12 claimed full-cohort Outside-Industry, plus 6 phantom Direct Peers)
+    payload_impossible_subset: dict[str, Any] = {
+        "matrix_export": {
+            "cohort_header": {
+                "title": "PCT — FOAK Scale-Up Precedent Matrix",
+                "total_matching_arcs": 40,
+                "concluded_outcomes": 10,
+                "domain_counts": {"same": 6, "cross": 12, "small_scale": 0, "unknown": 0},
+            },
+            "anchor_context": {
+                "ticker": "PCT",
+                "cik": "0001830033",
+                "company": "PureCycle Technologies, Inc.",
+                "sic_code": "2821",
+                "sic_industry": "Plastics Materials & Resins",
+            },
+            "precedent_rows": rows_14,
+        }
+    }
+    wb_subset = bpw.compile_precedent_workbook(payload_impossible_subset)
+    cs_subset = wb_subset["Cohort Summary"]
+    # Contradictory full-cohort domain counts must be suppressed in favor of Structural Analog Scope
+    assert cs_subset["D28"].value == "Structural Analog Scope"
+    assert isinstance(cs_subset["D29"].value, str)
+
+    # Case C: Dedup drops self-precedent + duplicate Direct Peers when total_matching <= raw_loaded
+    payload_dedup_recount: dict[str, Any] = {
+        "matrix_export": {
+            "cohort_header": {
+                "title": "PCT — Dedup Domain Recount",
+                "total_matching_arcs": 4,
+                "domain_counts": {"same": 3, "cross": 1},
+            },
+            "anchor_context": {
+                "ticker": "PCT",
+                "cik": "0001830033",
+                "company": "PureCycle Technologies, Inc.",
+            },
+            "precedent_rows": [
+                {
+                    "arc_id": 6001,
+                    "ticker": "PCT",
+                    "cik": "0001830033",
+                    "company": "PureCycle Technologies, Inc.",
+                    "domain_label": "Direct Peer",
+                    "episode_state": "Active (<12m)",
+                },
+                {
+                    "arc_id": 6002,
+                    "ticker": "DNMR",
+                    "cik": "0001790002",
+                    "company": "Danimer Scientific, Inc.",
+                    "domain_label": "Direct Peer",
+                    "episode_state": "Dormant (>12m)",
+                },
+                {
+                    "arc_id": 6003,
+                    "ticker": "DNMR",
+                    "cik": "0001790002",
+                    "company": "Danimer Scientific Inc",
+                    "domain_label": "Direct Peer",
+                    "episode_state": "Dormant (>12m)",
+                },
+                {
+                    "arc_id": 6004,
+                    "ticker": "ERII",
+                    "cik": "0001421517",
+                    "company": "Energy Recovery, Inc.",
+                    "domain_label": "Outside-Industry",
+                    "episode_state": "Active (<12m)",
+                },
+            ],
+        }
+    }
+    wb_dedup = bpw.compile_precedent_workbook(payload_dedup_recount)
+    cs_dedup = wb_dedup["Cohort Summary"]
+    # Only 1 Direct Peer (DNMR) and 1 Outside-Industry (ERII) survive dedup -> never claim 3 Direct Peers
+    if cs_dedup["D28"].value == "Full Cohort Cases":
+        assert cs_dedup["D29"].value == 1
+        assert cs_dedup["D30"].value == 1
+    else:
+        assert cs_dedup["D28"].value == "Structural Analog Scope"
+
+
+def test_compile_workbook_from_curated_arc_finder_and_get_arc_details_payload() -> None:
+    """build_precedent_workbook must compile cleanly from curated arc_finder + get_arc_details JSON."""
+    curated_payload: dict[str, Any] = {
+        "query": "FOAK chemical plant commissioning delays and municipal project bond covenant waivers",
+        "strategy": "turbopuffer_hybrid",
+        "anchor_context": {
+            "ticker": "PCT",
+            "cik": "0001830033",
+            "company": "PureCycle Technologies, Inc.",
+            "sic_code": "2821",
+            "sic_industry": "Plastics Materials & Resins",
+            "baseline_industry": "specialty_chemicals",
+        },
+        "arcs": [
+            {
+                "arc_id": 8101,
+                "company_ticker": "ARQ",
+                "company_name": "Arq, Inc.",
+                "company_cik": "1515156",
+                "sic_code": "2890",
+                "sic_industry": "Miscellaneous Chemical Products",
+                "baseline_industry": ["specialty_chemicals"],
+                "match_domain": "same",
+                "start_date": "2023-02-01",
+                "end_date": "2026-03-10",
+                "compressed_label": "Red River GAC Facility Expansion & Feedstock Qualification",
+                "mechanism": "capacity_expansion",
+                "execution_vehicle": "operational_rollout",
+                "catalyst": "commercial_scaling",
+                "episode_state": "Active (<12m)",
+                "trajectory": "Expansion → Defensive (inflected)",
+                "factual_milestones": ["8-K 1.01 Material Agreement"],
+                "situation_count": 5,
+                "edgar_url": "https://www.sec.gov/Archives/edgar/data/1515156/000151515626000012/arq-10k.htm",
+                "evidence_snippet": "Scaled granular activated carbon facility through commissioning delays.",
+            },
+            {
+                "arc_id": 8102,
+                "company_ticker": "LAZR",
+                "company_name": "Luminar Technologies, Inc.",
+                "company_cik": "0001758057",
+                "is_delisted_backfill": True,
+                "listing_status": "Delisted / Acquired",
+                "sic_code": "3714",
+                "sic_industry": "Motor Vehicle Parts & Accessories",
+                "match_domain": "cross",
+                "start_date": "2023-05-01",
+                "end_date": "2025-12-18",
+                "compressed_label": "Series Production Contract Manufacturing Ramp & Chapter 11",
+                "mechanism": "organic_restructuring",
+                "execution_vehicle": "organizational_restructuring",
+                "catalyst": "liquidity_pressure",
+                "episode_state": "Wind-Down / Abandoned",
+                "trajectory_shape": "Expansion → Contraction (reversed)",
+                "has_reversal": True,
+                "factual_milestones": ["8-K 1.03 Bankruptcy"],
+                "situation_count": 4,
+                "edgar_url": "https://www.sec.gov/Archives/edgar/data/1758057/000175805725000091/lazr-8k.htm",
+            },
+            {
+                "arc_id": 8103,
+                "company_ticker": "PCT",
+                "company_name": "PureCycle Technologies, Inc.",
+                "company_cik": "0001830033",
+                "sic_code": "2821",
+                "compressed_label": "Ironton Flagship Self-Precedent Should Be Stripped",
+            },
+        ],
+        "arc_details": [
+            {
+                "arc_id": 8101,
+                "company_name": "Arq, Inc.",
+                "situations": [
+                    {
+                        "filing_date": "2025-08-12",
+                        "form_type": "10-Q",
+                        "item_type": "Item 2 MD&A",
+                        "progress_stage": "Scaling",
+                        "outcome_direction": "Defensive",
+                        "action": "Disclosed thermal commissioning adjustments at Red River GAC line.",
+                        "motivation": "Achieve commercial-grade activation yield targets.",
+                        "accession_number": "0001515156-25-000041",
+                        "filing_url": "https://www.sec.gov/Archives/edgar/data/1515156/000151515625000041/arq-10q.htm",
+                    }
+                ],
+            },
+            {
+                "arc_id": 8102,
+                "company_name": "Luminar Technologies, Inc.",
+                "situations": [
+                    {
+                        "filing_date": "2025-12-18",
+                        "form_type": "8-K",
+                        "item_type": "Item 1.03",
+                        "factual_milestone": "8-K 1.03 Bankruptcy",
+                        "progress_stage": "Resolved",
+                        "outcome_direction": "Contraction",
+                        "action": "Filed voluntary Chapter 11 petition and $110M 363 sale process for LSI.",
+                        "motivation": "Address unsustainable fixed manufacturing and convertible debt load.",
+                        "accession_number": "0001758057-25-000091",
+                        "filing_url": "https://www.sec.gov/Archives/edgar/data/1758057/000175805725000091/lazr-8k.htm",
+                    }
+                ],
+            },
+        ],
+    }
+
+    wb = bpw.compile_precedent_workbook(curated_payload)
+    assert wb.sheetnames == [
+        "Cohort Summary",
+        "Precedent Matrix",
+        "Condition Scorecard",
+        "SEC Filing Trail",
+    ]
+    _assert_zero_synthetic_outcome_artifacts(wb)
+
+    pm = wb["Precedent Matrix"]
+    # Self-precedent PCT (8103) stripped; Arq (8101) and Luminar (8102) kept
+    assert pm.max_row == 6
+    assert pm["A5"].value == "ARQ"
+    assert pm["B5"].value == "0001515156"
+    assert pm["C5"].value == "Active"
+    assert pm["G5"].value == "Direct Peer"
+    assert pm["N5"].value == "Active (<12m)"
+    assert str(pm["R5"].value).startswith('=HYPERLINK("https://www.sec.gov/')
+
+    # Delisted Luminar: blank ticker, 10-digit CIK, Outside-Industry, Wind-Down / Abandoned
+    assert pm["A6"].value is None
+    assert pm["B6"].value == "0001758057"
+    assert pm["C6"].value == "Delisted / Acquired"
+    assert pm["G6"].value == "Outside-Industry"
+    assert pm["N6"].value == "Wind-Down / Abandoned"
+    assert "8-K 1.03 Bankruptcy" in str(pm["O6"].value)
+
+    # SEC Filing Trail populated cleanly from arc_details situations
+    ft = wb["SEC Filing Trail"]
+    assert ft.max_row == 6
+    assert ft["A5"].value == "ARQ"
+    assert ft["B5"].value == "0001515156"
+    assert ft["A6"].value is None  # LAZR delisted ticker blanked in trail too!
+    assert "Chapter 11" in str(ft["I6"].value)
+    assert str(ft["K6"].value).startswith('=HYPERLINK("https://www.sec.gov/')
+    # evidence_snippet from arc_finder renders cleanly in Operational Mechanics (Col P)
+    assert "granular activated carbon" in str(pm["P5"].value).lower()
+
+
+def test_luminar_bankruptcy_precedence_and_purecycle_non_reversal_contraction() -> None:
+    """Reproduce #10/#11 parity fixes: 8-K 1.03/3.01 > 5.01, and Contraction != auto-reversed."""
+    ref = date(2026, 12, 6)
+
+    # 1. Luminar 435205: Chapter 11 + 363 sale has BOTH 8-K 1.03 Bankruptcy AND 8-K 5.01 Change of Control
+    luminar_row = {
+        "arc_id": 435205,
+        "company": "Luminar Technologies, Inc.",
+        "resolution_type": "Pivot",
+        "end_date": "2026-04-07",
+        "factual_milestones": [
+            "8-K 1.03 Bankruptcy",
+            "8-K 3.01 Delisting",
+            "8-K 5.01 Change of Control",
+        ],
+    }
+    assert bpw.resolve_episode_state(luminar_row, reference_date=ref) == "Wind-Down / Abandoned"
+
+    # 2. PureCycle 312526: Expansion -> Defensive -> Contraction without explicit reversal
+    pct_row = {
+        "arc_id": 312526,
+        "company": "PureCycle Technologies, Inc.",
+        "resolution_type": "Ongoing",
+        "end_date": "2024-03-28",
+        "trajectory_shape": None,
+        "trajectory_sequence": "Expansion → Defensive → Contraction",
+        "has_reversal": False,
+        "factual_milestones": [],
+    }
+    collapsed = bpw.compress_trajectory_sequence(pct_row["trajectory_sequence"])
+    assert collapsed == "Expansion → Defensive → Contraction (contracted)"
+    assert "(reversed)" not in collapsed.lower()
+    assert bpw.resolve_episode_state(pct_row, reference_date=ref) == "Dormant (>12m)"
+    traj_text = bpw.format_trajectory_and_milestones(pct_row, reference_date=ref)
+    assert traj_text == "Expansion → Defensive → Contraction (contracted)"
+
+    # 3. Control: explicit has_reversal=True replaces (contracted) cleanly without stacking
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {
+                "trajectory_shape": "Expansion → Defensive → Contraction (contracted)",
+                "has_reversal": True,
+            },
+            reference_date=ref,
+        )
+        == "Expansion → Defensive → Contraction (reversed)"
+    )

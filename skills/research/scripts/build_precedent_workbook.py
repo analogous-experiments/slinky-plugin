@@ -462,7 +462,7 @@ def resolve_row_cik(
         resolved = normalize_cik(row.get(key))
         if resolved is not None:
             return resolved
-    for url_key in ("primary_sec_url", "sec_url", "source_url"):
+    for url_key in ("primary_sec_url", "sec_url", "source_url", "edgar_url", "filing_url"):
         resolved = extract_cik_from_url(row.get(url_key))
         if resolved is not None:
             return resolved
@@ -519,17 +519,18 @@ def resolve_domain_label(row: Mapping[str, Any]) -> str | None:
 
 def _is_row_delisted(row: Mapping[str, Any]) -> bool:
     """Return ``True`` when row metadata marks the issuer as delisted, acquired, or defunct."""
-    raw_defunct = row.get("is_defunct")
-    if raw_defunct is True or (
-        isinstance(raw_defunct, str) and raw_defunct.strip().lower() in {"true", "t", "1", "yes"}
-    ):
-        return True
+    for flag_key in ("is_defunct", "is_delisted_backfill"):
+        raw_flag = row.get(flag_key)
+        if raw_flag is True or (
+            isinstance(raw_flag, str) and raw_flag.strip().lower() in {"true", "t", "1", "yes"}
+        ):
+            return True
     explicit = clean_optional_str(row.get("listing_status"))
     if explicit is not None:
         low = explicit.lower()
         if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged")):
             return True
-    for key in ("clean_ticker", "ticker"):
+    for key in ("clean_ticker", "ticker", "company_ticker"):
         raw_ticker = clean_optional_str(row.get(key))
         if raw_ticker is not None and raw_ticker.upper() == DELISTED_TICKER_LABEL:
             return True
@@ -700,9 +701,12 @@ def compress_trajectory_sequence(raw_sequence: Any) -> str | None:
     if not parts:
         return None
 
+    explicit_reversal = False
     normalized: list[str] = []
     for part in parts:
         base = re.sub(r"\s*\([^)]*\)\s*$", "", part).strip()
+        if base.lower() in {"reversal", "reversing", "unwound"}:
+            explicit_reversal = True
         label = _TRAJECTORY_TOKEN_NORMALIZER.get(base.lower()) or humanize_label(base) or base
         if not normalized or normalized[-1] != label:
             normalized.append(label)
@@ -717,6 +721,8 @@ def compress_trajectory_sequence(raw_sequence: Any) -> str | None:
             collapsed.append(tok)
 
     if len(collapsed) == 1:
+        if explicit_reversal:
+            return f"{collapsed[0]} (reversed)"
         if collapsed[0] == "Pivot":
             return "Pivot (shifted)"
         return f"{collapsed[0]} (steady)"
@@ -730,11 +736,12 @@ def compress_trajectory_sequence(raw_sequence: Any) -> str | None:
         chain = collapsed
 
     shape_core = " → ".join(chain)
-    has_reversal = first == "Expansion" and last in {"Contraction", "Defensive"}
-    if has_reversal:
+    if explicit_reversal:
         return f"{shape_core} (reversed)"
     if "Pivot" in chain:
         return f"{shape_core} (shifted)"
+    if last == "Contraction":
+        return f"{shape_core} (contracted)"
     return f"{shape_core} (inflected)"
 
 
@@ -766,19 +773,19 @@ def resolve_episode_state(
     ).lower()
 
     if (
-        any(tok in legacy_res for tok in ("merged", "acquir"))
-        or any(tok in status for tok in ("merged", "acquir"))
-        or "8-k 5.01" in milestone_blob
-    ):
-        return EPISODE_STATE_MERGED
-
-    if (
         any(tok in legacy_res for tok in ("abandon", "wind-down", "wind_down", "terminat", "bankrupt"))
         or any(tok in status for tok in ("abandon", "wind-down", "wind_down", "terminat", "bankrupt"))
         or "8-k 1.03" in milestone_blob
         or "8-k 3.01" in milestone_blob
     ):
         return EPISODE_STATE_WINDDOWN
+
+    if (
+        any(tok in legacy_res for tok in ("merged", "acquir"))
+        or any(tok in status for tok in ("merged", "acquir"))
+        or "8-k 5.01" in milestone_blob
+    ):
+        return EPISODE_STATE_MERGED
 
     if (
         has_reversal
@@ -811,7 +818,7 @@ def resolve_episode_state(
 
 
 _TRAILING_TRAJECTORY_QUALIFIER_RE = re.compile(
-    r"\s*\((?:pivoted|shifted|steady|inflected|oscillating)\)\s*$",
+    r"\s*\((?:pivoted|shifted|steady|inflected|contracted|oscillating)\)\s*$",
     re.IGNORECASE,
 )
 
@@ -832,7 +839,9 @@ def format_trajectory_and_milestones(
     reference_date: date | None = None,
 ) -> str | None:
     """Render concise ``Trajectory & Milestones`` cell without raw ping-pong chains."""
-    raw_shape = clean_optional_str(row.get("trajectory_shape"))
+    raw_shape = clean_optional_str(row.get("trajectory_shape")) or clean_optional_str(
+        row.get("trajectory")
+    )
     if raw_shape is not None:
         arrow_count = raw_shape.count("→") + raw_shape.count("->")
         shape = compress_trajectory_sequence(raw_shape) if (arrow_count > 3 or len(raw_shape) > 90) else raw_shape
@@ -876,6 +885,10 @@ def format_operational_mechanics(row: Mapping[str, Any]) -> str | None:
         clean_optional_str(row.get("operational_mechanics"))
         or clean_optional_str(row.get("mechanics_summary"))
         or clean_optional_str(row.get("outcome_summary"))
+        or clean_optional_str(row.get("evidence_snippet"))
+        or clean_optional_str(row.get("summary"))
+        or clean_optional_str(row.get("narrative"))
+        or clean_optional_str(row.get("arc_summary"))
     )
     if raw is None:
         return None
@@ -1291,6 +1304,259 @@ def _resolve_reference_date(
     return max(observed) if observed else DETERMINISTIC_CREATED_AT.date()
 
 
+def _extract_tag_set(value: Any) -> set[str]:
+    """Normalize a string or sequence of snake_case industry tags to a lowercase set."""
+    if isinstance(value, str):
+        cleaned = clean_optional_str(value)
+        return {cleaned.lower()} if cleaned is not None else set()
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        tags: set[str] = set()
+        for item in value:
+            cleaned = clean_optional_str(item)
+            if cleaned is not None:
+                tags.add(cleaned.lower())
+        return tags
+    return set()
+
+
+def _infer_domain_from_anchor(
+    row: Mapping[str, Any],
+    anchor_context: Mapping[str, Any] | None,
+) -> str | None:
+    """Infer ``Direct Peer`` vs ``Outside-Industry`` from SIC/baseline overlap when unset."""
+    if not anchor_context:
+        return None
+    anchor_sic = clean_optional_str(anchor_context.get("sic_code"))
+    row_sic = clean_optional_str(row.get("sic_code"))
+    if anchor_sic and row_sic and len(anchor_sic) >= 2 and len(row_sic) >= 2:
+        return DOMAIN_DIRECT_PEER if anchor_sic[:2] == row_sic[:2] else DOMAIN_OUTSIDE_INDUSTRY
+    anchor_tags = _extract_tag_set(anchor_context.get("baseline_industry"))
+    row_tags = _extract_tag_set(
+        row.get("baseline_industry") or row.get("company_baseline_industry")
+    )
+    if anchor_tags and row_tags:
+        return DOMAIN_DIRECT_PEER if (anchor_tags & row_tags) else DOMAIN_OUTSIDE_INDUSTRY
+    return None
+
+
+def _format_situation_form_and_section(sit: Mapping[str, Any]) -> str | None:
+    explicit = clean_optional_str(sit.get("form_and_section"))
+    if explicit is not None:
+        return explicit
+    form_type = clean_optional_str(sit.get("form_type") or sit.get("filing_form"))
+    item_type = clean_optional_str(sit.get("item_type") or sit.get("section"))
+    if form_type and item_type:
+        return f"{form_type} | {item_type}"
+    return form_type or item_type
+
+
+def _extract_arc_details_map(
+    raw_payload: Mapping[str, Any],
+    matrix_block: Mapping[str, Any],
+) -> dict[Any, Mapping[str, Any]]:
+    """Index optional ``arc_details`` / ``details`` records by ``arc_id`` for hydration."""
+    details_by_id: dict[Any, Mapping[str, Any]] = {}
+    for source in (
+        matrix_block.get("arc_details"),
+        raw_payload.get("arc_details"),
+        raw_payload.get("details"),
+    ):
+        for item in _coerce_dict_list(source):
+            aid = item.get("arc_id") if item.get("arc_id") is not None else item.get("id")
+            if aid is not None and aid not in details_by_id:
+                details_by_id[aid] = item
+    return details_by_id
+
+
+def _normalize_arc_record_to_precedent_row(
+    row: Mapping[str, Any],
+    *,
+    detail_arc: Mapping[str, Any] | None = None,
+    anchor_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Normalize ``arc_finder`` / ``get_arc_details`` / ``matrix_export`` rows onto one schema."""
+    merged: dict[str, Any] = dict(detail_arc) if detail_arc else {}
+    merged.update(row)
+    # Preserve rich nested situations from detail_arc when the summary row lacks them
+    if detail_arc and not merged.get("situations") and detail_arc.get("situations"):
+        merged["situations"] = detail_arc.get("situations")
+
+    if merged.get("arc_id") is None and merged.get("id") is not None:
+        merged["arc_id"] = merged["id"]
+    if not clean_optional_str(merged.get("company")):
+        comp = clean_optional_str(merged.get("company_name"))
+        if comp is not None:
+            merged["company"] = comp
+    if not clean_optional_str(merged.get("ticker")):
+        tkr = clean_optional_str(merged.get("company_ticker"))
+        if tkr is not None:
+            merged["ticker"] = tkr
+
+    cik = resolve_row_cik(merged)
+    if cik is not None:
+        merged["cik"] = cik
+
+    if not clean_optional_str(merged.get("sic_industry")):
+        fallback_ind = clean_optional_str(merged.get("company_industry"))
+        if fallback_ind is None:
+            tags = _extract_tag_set(
+                merged.get("baseline_industry") or merged.get("company_baseline_industry")
+            )
+            if tags:
+                fallback_ind = sorted(tags)[0]
+        if fallback_ind is not None:
+            merged["sic_industry"] = fallback_ind
+
+    if not clean_optional_str(merged.get("case_label")):
+        case_lbl = clean_optional_str(merged.get("compressed_label")) or clean_optional_str(
+            merged.get("title")
+        )
+        if case_lbl is not None:
+            merged["case_label"] = case_lbl
+    if not clean_optional_str(merged.get("play_label")) and merged.get("mechanism"):
+        merged["play_label"] = merged["mechanism"]
+    if not clean_optional_str(merged.get("vehicle_label")) and merged.get("execution_vehicle"):
+        merged["vehicle_label"] = merged["execution_vehicle"]
+    if not clean_optional_str(merged.get("catalyst_label")) and merged.get("catalyst"):
+        merged["catalyst_label"] = merged["catalyst"]
+    if not clean_optional_str(merged.get("trajectory_shape")) and clean_optional_str(
+        merged.get("trajectory")
+    ):
+        merged["trajectory_shape"] = merged["trajectory"]
+
+    situations = _coerce_dict_list(merged.get("situations"))
+    if not clean_optional_str(merged.get("primary_sec_url")):
+        primary_url = (
+            clean_optional_str(merged.get("edgar_url"))
+            or clean_optional_str(merged.get("sec_url"))
+            or clean_optional_str(merged.get("source_url"))
+            or clean_optional_str(merged.get("filing_url"))
+        )
+        if primary_url is None:
+            for sit in reversed(situations):
+                primary_url = (
+                    clean_optional_str(sit.get("sec_url"))
+                    or clean_optional_str(sit.get("filing_url"))
+                    or clean_optional_str(sit.get("edgar_url"))
+                )
+                if primary_url is not None:
+                    break
+        if primary_url is not None:
+            merged["primary_sec_url"] = primary_url
+
+    if situations:
+        latest_sit = situations[-1]
+        if not clean_optional_str(merged.get("primary_filing_form")):
+            form_val = clean_optional_str(
+                latest_sit.get("form_type") or latest_sit.get("filing_form")
+            )
+            if form_val is not None:
+                merged["primary_filing_form"] = form_val
+        if not clean_optional_str(merged.get("primary_filing_date")):
+            fdate = clean_optional_str(
+                latest_sit.get("filing_date") or latest_sit.get("effective_date")
+            )
+            if fdate is not None:
+                merged["primary_filing_date"] = fdate
+        if not clean_optional_str(merged.get("primary_accession")):
+            acc = clean_optional_str(latest_sit.get("accession_number"))
+            if acc is not None:
+                merged["primary_accession"] = acc
+        if format_operational_mechanics(merged) is None:
+            first_action = next(
+                (clean_optional_str(s.get("action")) for s in situations if clean_optional_str(s.get("action"))),
+                None,
+            )
+            if first_action is not None:
+                merged["operational_mechanics"] = first_action
+        if optional_int(merged.get("sec_filing_count")) is None and optional_int(
+            merged.get("situation_count")
+        ) is None:
+            merged["sec_filing_count"] = len(situations)
+
+    if resolve_domain_label(merged) is None:
+        inferred = _infer_domain_from_anchor(merged, anchor_context)
+        if inferred is not None:
+            merged["domain_label"] = inferred
+
+    return merged
+
+
+def _synthesize_filing_trail_from_arcs(
+    precedent_rows: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], ...]:
+    """Synthesize chronological ``SEC Filing Trail`` rows from hydrated arc ``situations``."""
+    trail: list[dict[str, Any]] = []
+    for prow in precedent_rows:
+        situations = _coerce_dict_list(prow.get("situations"))
+        if not situations:
+            continue
+        arc_rows: list[tuple[str, int, dict[str, Any]]] = []
+        prow_cik = resolve_row_cik(prow)
+        is_delisted = _is_row_delisted(prow)
+        resolved_clean_ticker = None if is_delisted else format_clean_ticker(prow)
+        for idx, sit in enumerate(situations):
+            fdate = clean_optional_str(
+                sit.get("filing_date") or sit.get("effective_date") or sit.get("filed_at")
+            )
+            sec_url = (
+                clean_optional_str(sit.get("sec_url"))
+                or clean_optional_str(sit.get("filing_url"))
+                or clean_optional_str(sit.get("edgar_url"))
+            )
+            sit_cik = resolve_row_cik(sit) or extract_cik_from_url(sec_url) or prow_cik
+            item = {
+                "arc_id": prow.get("arc_id"),
+                "ticker": None if is_delisted else prow.get("ticker"),
+                "clean_ticker": resolved_clean_ticker,
+                "is_defunct": is_delisted,
+                "cik": sit_cik,
+                "company": clean_optional_str(prow.get("company")),
+                "case_label": format_case_label(prow),
+                "filing_date": fdate,
+                "form_and_section": _format_situation_form_and_section(sit),
+                "factual_milestone": clean_optional_str(sit.get("factual_milestone")),
+                "stage_label": clean_optional_str(
+                    sit.get("stage_label") or sit.get("progress_stage")
+                ),
+                "direction_label": clean_optional_str(
+                    sit.get("direction_label") or sit.get("outcome_direction")
+                ),
+                "action": clean_optional_str(sit.get("action")),
+                "motivation": clean_optional_str(sit.get("motivation")),
+                "accession_number": clean_optional_str(sit.get("accession_number")),
+                "sec_url": sec_url,
+            }
+            arc_rows.append((fdate or "", idx, item))
+        arc_rows.sort(key=lambda entry: (entry[0], entry[1]))
+        trail.extend(item for _, _, item in arc_rows)
+    return tuple(trail)
+
+
+def _count_loaded_domains(precedent_rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Count canonical ``Domain`` labels across the final deduplicated ``Precedent Matrix`` rows."""
+    counts: dict[str, int] = {lbl: 0 for lbl, _aliases, _desc in DOMAIN_CANONICAL_ROWS}
+    for row in precedent_rows:
+        label = resolve_domain_label(row)
+        if label in counts:
+            counts[label] += 1
+    return counts
+
+
+def _count_loaded_episode_states(
+    precedent_rows: Sequence[Mapping[str, Any]],
+    *,
+    reference_date: date,
+) -> dict[str, int]:
+    """Count canonical ``Episode State`` labels across final ``Precedent Matrix`` rows."""
+    counts: dict[str, int] = {lbl: 0 for lbl, _aliases, _desc in EPISODE_STATE_CANONICAL_ROWS}
+    for row in precedent_rows:
+        state = resolve_episode_state(row, reference_date=reference_date)
+        if state in counts:
+            counts[state] += 1
+    return counts
+
+
 def normalize_workbook_payload(
     raw_payload: Mapping[str, Any],
     *,
@@ -1305,23 +1571,40 @@ def normalize_workbook_payload(
         nested_export if isinstance(nested_export, Mapping) else raw_payload
     )
 
-    raw_precedent_rows = _coerce_dict_list(matrix_block.get("precedent_rows"))
+    raw_anchor = matrix_block.get("anchor_context")
+    if raw_anchor is None:
+        raw_anchor = raw_payload.get("anchor_context")
+    anchor_context = raw_anchor if isinstance(raw_anchor, Mapping) and bool(raw_anchor) else None
+
+    arc_details_map = _extract_arc_details_map(raw_payload, matrix_block)
+    raw_source_rows = (
+        _coerce_dict_list(matrix_block.get("precedent_rows"))
+        or _coerce_dict_list(matrix_block.get("arcs"))
+        or _coerce_dict_list(raw_payload.get("arcs"))
+        or _coerce_dict_list(raw_payload.get("results"))
+        or _coerce_dict_list(raw_payload.get("arc_details"))
+    )
+    raw_precedent_rows = tuple(
+        _normalize_arc_record_to_precedent_row(
+            row,
+            detail_arc=arc_details_map.get(
+                row.get("arc_id") if row.get("arc_id") is not None else row.get("id")
+            ),
+            anchor_context=anchor_context,
+        )
+        for row in raw_source_rows
+    )
     wire_rows = _coerce_dict_list(matrix_block.get("wire_rows")) or _coerce_dict_list(
         raw_payload.get("wire_rows")
     )
 
     raw_header = matrix_block.get("cohort_header")
     fallback_summary = raw_payload.get("cohort_summary")
-    cohort_header: Mapping[str, Any] = (
-        raw_header
+    cohort_header: dict[str, Any] = (
+        dict(raw_header)
         if isinstance(raw_header, Mapping)
-        else (fallback_summary if isinstance(fallback_summary, Mapping) else {})
+        else (dict(fallback_summary) if isinstance(fallback_summary, Mapping) else {})
     )
-
-    raw_anchor = matrix_block.get("anchor_context")
-    if raw_anchor is None:
-        raw_anchor = raw_payload.get("anchor_context")
-    anchor_context = raw_anchor if isinstance(raw_anchor, Mapping) and bool(raw_anchor) else None
 
     precedent_rows, dropped_arc_ids = _dedup_precedent_rows(raw_precedent_rows, anchor_context)
 
@@ -1331,9 +1614,21 @@ def normalize_workbook_payload(
             "wire_rows are empty (absence is never zero)."
         )
 
+    if not cohort_header and precedent_rows:
+        query_title = clean_optional_str(raw_payload.get("query"))
+        anchor_name = clean_optional_str((anchor_context or {}).get("company"))
+        if anchor_name:
+            cohort_header["title"] = f"{anchor_name} — Curated Structural Precedent Comps"
+        elif query_title:
+            cohort_header["title"] = f"Structural Precedent Comps — {query_title[:90]}"
+        cohort_header["total_matching_arcs"] = len(precedent_rows)
+
     raw_trail_rows = _coerce_dict_list(
         matrix_block.get("filing_trail_rows")
     ) or _coerce_dict_list(raw_payload.get("filing_trail_rows"))
+    if not raw_trail_rows and precedent_rows:
+        raw_trail_rows = _synthesize_filing_trail_from_arcs(precedent_rows)
+
     if dropped_arc_ids:
         filing_trail_rows = tuple(
             row
@@ -1355,12 +1650,9 @@ def normalize_workbook_payload(
 
     raw_precedent_count = len(raw_precedent_rows)
     total_matching = optional_int(cohort_header.get("total_matching_arcs"))
-    if (
-        len(precedent_rows) < raw_precedent_count
-        and episode_state_counts
-        and total_matching is not None
-        and total_matching <= raw_precedent_count
-    ):
+    is_loaded_only_pool = total_matching is None or total_matching <= raw_precedent_count
+
+    if episode_state_counts and is_loaded_only_pool:
         state_sum = sum(
             lookup_case_insensitive_count(
                 episode_state_counts,
@@ -1370,13 +1662,61 @@ def normalize_workbook_payload(
             or 0
             for state_label, aliases, _desc in EPISODE_STATE_CANONICAL_ROWS
         )
-        if state_sum <= raw_precedent_count:
-            recounted: dict[str, int] = {}
-            for prow in precedent_rows:
-                state = resolve_episode_state(prow, reference_date=reference_date)
-                if state is not None:
-                    recounted[state] = recounted.get(state, 0) + 1
-            episode_state_counts = recounted
+        if state_sum <= raw_precedent_count and (
+            len(precedent_rows) < raw_precedent_count
+            or any(
+                (
+                    lookup_case_insensitive_count(
+                        episode_state_counts,
+                        (state_label, *aliases),
+                        has_cohort_pool=True,
+                    )
+                    or 0
+                )
+                != loaded_cnt
+                for (state_label, aliases, _desc), loaded_cnt in zip(
+                    EPISODE_STATE_CANONICAL_ROWS,
+                    (
+                        _count_loaded_episode_states(
+                            precedent_rows, reference_date=reference_date
+                        )[lbl]
+                        for lbl, _, _ in EPISODE_STATE_CANONICAL_ROWS
+                    ),
+                    strict=True,
+                )
+            )
+        ):
+            episode_state_counts = _count_loaded_episode_states(
+                precedent_rows, reference_date=reference_date
+            )
+
+    if domain_counts and is_loaded_only_pool:
+        loaded_domains = _count_loaded_domains(precedent_rows)
+        domain_sum = sum(
+            lookup_case_insensitive_count(
+                domain_counts,
+                (domain_label, *aliases),
+                has_cohort_pool=True,
+            )
+            or 0
+            for domain_label, aliases, _desc in DOMAIN_CANONICAL_ROWS
+        )
+        if domain_sum <= raw_precedent_count and (
+            len(precedent_rows) < raw_precedent_count
+            or any(
+                (
+                    lookup_case_insensitive_count(
+                        domain_counts,
+                        (domain_label, *aliases),
+                        has_cohort_pool=True,
+                    )
+                    or 0
+                )
+                != loaded_domains[domain_label]
+                for domain_label, aliases, _desc in DOMAIN_CANONICAL_ROWS
+            )
+        ):
+            domain_counts = loaded_domains
 
     return WorkbookPayload(
         cohort_header=cohort_header,
@@ -2305,9 +2645,17 @@ class CohortSummarySheet(WorkbookSheet):
             else {}
         )
         state_counts_total = sum(deduped_state_counts.values())
+        loaded_state_counts = _count_loaded_episode_states(
+            payload.precedent_rows, reference_date=payload.reference_date
+        )
+        subset_consistent = bool(deduped_state_counts) and all(
+            deduped_state_counts[lbl] >= loaded_state_counts.get(lbl, 0)
+            for lbl, _aliases, _desc in EPISODE_STATE_CANONICAL_ROWS
+        )
         has_state_pool = (
             bool(payload.episode_state_counts)
             and state_counts_total > 0
+            and subset_consistent
             and (
                 total_matching is None
                 or total_matching <= raw_loaded_count
@@ -2862,9 +3210,29 @@ class CohortSummarySheet(WorkbookSheet):
             else {}
         )
         domain_counts_total = sum(deduped_domain_counts.values())
+        loaded_domain_counts = _count_loaded_domains(payload.precedent_rows)
+        subset_consistent = bool(deduped_domain_counts) and all(
+            deduped_domain_counts.get(lbl, 0) >= loaded_domain_counts.get(lbl, 0)
+            for lbl, _aliases, _desc in DOMAIN_CANONICAL_ROWS
+        )
+        total_consistent = bool(deduped_domain_counts) and (
+            total_matching is None
+            or (
+                domain_counts_total <= total_matching
+                and (
+                    total_matching > loaded_count
+                    or all(
+                        deduped_domain_counts.get(lbl, 0) == loaded_domain_counts.get(lbl, 0)
+                        for lbl, _aliases, _desc in DOMAIN_CANONICAL_ROWS
+                    )
+                )
+            )
+        )
         has_domain_pool = (
             bool(payload.domain_counts)
             and domain_counts_total > 0
+            and subset_consistent
+            and total_consistent
             and (
                 total_matching is None
                 or total_matching <= raw_loaded_count
