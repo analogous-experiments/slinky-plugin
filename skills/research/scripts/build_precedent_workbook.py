@@ -791,12 +791,12 @@ def resolve_episode_state(
     if milestones:
         return EPISODE_STATE_8K
 
-    if any(tok in status for tok in ("dormant", "stale")):
-        return EPISODE_STATE_DORMANT
-
     end_dt = parse_excel_date(row.get("end_date"))
     if end_dt is not None and reference_date is not None:
         return EPISODE_STATE_ACTIVE if (reference_date - end_dt).days <= 365 else EPISODE_STATE_DORMANT
+
+    if any(tok in status for tok in ("dormant", "stale")):
+        return EPISODE_STATE_DORMANT
 
     if any(tok in status for tok in ("active", "ongoing")):
         return EPISODE_STATE_ACTIVE

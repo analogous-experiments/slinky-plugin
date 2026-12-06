@@ -582,6 +582,51 @@ def test_resolve_episode_state_explicit_and_deterministic_fallback() -> None:
     ) == "Factual 8-K Event"
 
 
+def test_resolve_episode_state_fresh_end_date_overrides_stale_status() -> None:
+    ref = date(2026, 12, 6)
+    # Ongoing arc with fresh end_date <= 365d must stay Active (<12m) even if DB status='stale'
+    assert (
+        bpw.resolve_episode_state(
+            {
+                "company": "PureCycle Technologies, Inc.",
+                "resolution_type": "Ongoing",
+                "status": "stale",
+                "end_date": "2026-11-06",
+            },
+            reference_date=ref,
+        )
+        == "Active (<12m)"
+    )
+    # Old end_date > 365d must resolve to Dormant (>12m) even if DB status='active'
+    assert (
+        bpw.resolve_episode_state(
+            {
+                "company": "Old Co",
+                "resolution_type": "Ongoing",
+                "status": "active",
+                "end_date": "2025-11-01",
+            },
+            reference_date=ref,
+        )
+        == "Dormant (>12m)"
+    )
+    # Missing end_date falls back to status
+    assert (
+        bpw.resolve_episode_state(
+            {"company": "Missing Date Stale", "resolution_type": "Ongoing", "status": "stale", "end_date": None},
+            reference_date=ref,
+        )
+        == "Dormant (>12m)"
+    )
+    assert (
+        bpw.resolve_episode_state(
+            {"company": "Missing Date Active", "resolution_type": "Ongoing", "status": "active", "end_date": None},
+            reference_date=ref,
+        )
+        == "Active (<12m)"
+    )
+
+
 # ── 2. Default Mode (Mode B, No Financials, Omitted --conditions-json) ───────
 
 
