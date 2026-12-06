@@ -462,7 +462,7 @@ def resolve_row_cik(
         resolved = normalize_cik(row.get(key))
         if resolved is not None:
             return resolved
-    for url_key in ("primary_sec_url", "sec_url", "source_url", "edgar_url", "filing_url"):
+    for url_key in ("primary_sec_url", "sec_url", "source_url", "edgar_url", "filing_url", "url"):
         resolved = extract_cik_from_url(row.get(url_key))
         if resolved is not None:
             return resolved
@@ -1339,11 +1339,36 @@ def _infer_domain_from_anchor(
     return None
 
 
+def _extract_situation_url(sit: Mapping[str, Any]) -> str | None:
+    return (
+        clean_optional_str(sit.get("sec_url"))
+        or clean_optional_str(sit.get("filing_url"))
+        or clean_optional_str(sit.get("edgar_url"))
+        or clean_optional_str(sit.get("url"))
+    )
+
+
+def _extract_situation_form(sit: Mapping[str, Any]) -> str | None:
+    return (
+        clean_optional_str(sit.get("filing_type"))
+        or clean_optional_str(sit.get("form_type"))
+        or clean_optional_str(sit.get("filing_form"))
+    )
+
+
+def _extract_situation_date(sit: Mapping[str, Any]) -> str | None:
+    return (
+        clean_optional_str(sit.get("filing_date"))
+        or clean_optional_str(sit.get("effective_date"))
+        or clean_optional_str(sit.get("filed_at"))
+    )
+
+
 def _format_situation_form_and_section(sit: Mapping[str, Any]) -> str | None:
     explicit = clean_optional_str(sit.get("form_and_section"))
     if explicit is not None:
         return explicit
-    form_type = clean_optional_str(sit.get("form_type") or sit.get("filing_form"))
+    form_type = _extract_situation_form(sit)
     item_type = clean_optional_str(sit.get("item_type") or sit.get("section"))
     if form_type and item_type:
         return f"{form_type} | {item_type}"
@@ -1431,14 +1456,11 @@ def _normalize_arc_record_to_precedent_row(
             or clean_optional_str(merged.get("sec_url"))
             or clean_optional_str(merged.get("source_url"))
             or clean_optional_str(merged.get("filing_url"))
+            or clean_optional_str(merged.get("url"))
         )
         if primary_url is None:
             for sit in reversed(situations):
-                primary_url = (
-                    clean_optional_str(sit.get("sec_url"))
-                    or clean_optional_str(sit.get("filing_url"))
-                    or clean_optional_str(sit.get("edgar_url"))
-                )
+                primary_url = _extract_situation_url(sit)
                 if primary_url is not None:
                     break
         if primary_url is not None:
@@ -1447,15 +1469,11 @@ def _normalize_arc_record_to_precedent_row(
     if situations:
         latest_sit = situations[-1]
         if not clean_optional_str(merged.get("primary_filing_form")):
-            form_val = clean_optional_str(
-                latest_sit.get("form_type") or latest_sit.get("filing_form")
-            )
+            form_val = _extract_situation_form(latest_sit)
             if form_val is not None:
                 merged["primary_filing_form"] = form_val
         if not clean_optional_str(merged.get("primary_filing_date")):
-            fdate = clean_optional_str(
-                latest_sit.get("filing_date") or latest_sit.get("effective_date")
-            )
+            fdate = _extract_situation_date(latest_sit)
             if fdate is not None:
                 merged["primary_filing_date"] = fdate
         if not clean_optional_str(merged.get("primary_accession")):
@@ -1496,14 +1514,8 @@ def _synthesize_filing_trail_from_arcs(
         is_delisted = _is_row_delisted(prow)
         resolved_clean_ticker = None if is_delisted else format_clean_ticker(prow)
         for idx, sit in enumerate(situations):
-            fdate = clean_optional_str(
-                sit.get("filing_date") or sit.get("effective_date") or sit.get("filed_at")
-            )
-            sec_url = (
-                clean_optional_str(sit.get("sec_url"))
-                or clean_optional_str(sit.get("filing_url"))
-                or clean_optional_str(sit.get("edgar_url"))
-            )
+            fdate = _extract_situation_date(sit)
+            sec_url = _extract_situation_url(sit)
             sit_cik = resolve_row_cik(sit) or extract_cik_from_url(sec_url) or prow_cik
             item = {
                 "arc_id": prow.get("arc_id"),

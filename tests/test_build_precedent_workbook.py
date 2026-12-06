@@ -1760,7 +1760,7 @@ def test_compile_workbook_from_curated_arc_finder_and_get_arc_details_payload() 
                 "has_reversal": True,
                 "factual_milestones": ["8-K 1.03 Bankruptcy"],
                 "situation_count": 4,
-                "edgar_url": "https://www.sec.gov/Archives/edgar/data/1758057/000175805725000091/lazr-8k.htm",
+                # Omit edgar_url on summary row to verify fallback from get_arc_details situation `url`
             },
             {
                 "arc_id": 8103,
@@ -1777,15 +1777,15 @@ def test_compile_workbook_from_curated_arc_finder_and_get_arc_details_payload() 
                 "company_name": "Arq, Inc.",
                 "situations": [
                     {
-                        "filing_date": "2025-08-12",
-                        "form_type": "10-Q",
+                        "filed_at": "2025-08-12",
+                        "filing_type": "10-Q",
                         "item_type": "Item 2 MD&A",
                         "progress_stage": "Scaling",
                         "outcome_direction": "Defensive",
                         "action": "Disclosed thermal commissioning adjustments at Red River GAC line.",
                         "motivation": "Achieve commercial-grade activation yield targets.",
                         "accession_number": "0001515156-25-000041",
-                        "filing_url": "https://www.sec.gov/Archives/edgar/data/1515156/000151515625000041/arq-10q.htm",
+                        "url": "https://www.sec.gov/Archives/edgar/data/1515156/000151515625000041/arq-10q.htm",
                     }
                 ],
             },
@@ -1794,8 +1794,8 @@ def test_compile_workbook_from_curated_arc_finder_and_get_arc_details_payload() 
                 "company_name": "Luminar Technologies, Inc.",
                 "situations": [
                     {
-                        "filing_date": "2025-12-18",
-                        "form_type": "8-K",
+                        "filed_at": "2025-12-18",
+                        "filing_type": "8-K",
                         "item_type": "Item 1.03",
                         "factual_milestone": "8-K 1.03 Bankruptcy",
                         "progress_stage": "Resolved",
@@ -1803,7 +1803,7 @@ def test_compile_workbook_from_curated_arc_finder_and_get_arc_details_payload() 
                         "action": "Filed voluntary Chapter 11 petition and $110M 363 sale process for LSI.",
                         "motivation": "Address unsustainable fixed manufacturing and convertible debt load.",
                         "accession_number": "0001758057-25-000091",
-                        "filing_url": "https://www.sec.gov/Archives/edgar/data/1758057/000175805725000091/lazr-8k.htm",
+                        "url": "https://www.sec.gov/Archives/edgar/data/1758057/000175805725000091/lazr-8k.htm",
                     }
                 ],
             },
@@ -1828,21 +1828,28 @@ def test_compile_workbook_from_curated_arc_finder_and_get_arc_details_payload() 
     assert pm["G5"].value == "Direct Peer"
     assert pm["N5"].value == "Active (<12m)"
     assert str(pm["R5"].value).startswith('=HYPERLINK("https://www.sec.gov/')
+    assert "10-Q (2025-08-12)" in str(pm["R5"].value)
 
-    # Delisted Luminar: blank ticker, 10-digit CIK, Outside-Industry, Wind-Down / Abandoned
+    # Delisted Luminar: blank ticker, 10-digit CIK, Outside-Industry, Wind-Down / Abandoned,
+    # and primary_sec_url + form/date hydrated from get_arc_details `url` / `filing_type` / `filed_at`
     assert pm["A6"].value is None
     assert pm["B6"].value == "0001758057"
     assert pm["C6"].value == "Delisted / Acquired"
     assert pm["G6"].value == "Outside-Industry"
     assert pm["N6"].value == "Wind-Down / Abandoned"
     assert "8-K 1.03 Bankruptcy" in str(pm["O6"].value)
+    assert str(pm["R6"].value).startswith('=HYPERLINK("https://www.sec.gov/')
+    assert "8-K (2025-12-18)" in str(pm["R6"].value)
 
-    # SEC Filing Trail populated cleanly from arc_details situations
+    # SEC Filing Trail populated cleanly from live get_arc_details situation keys (`url`, `filing_type`, `filed_at`)
     ft = wb["SEC Filing Trail"]
     assert ft.max_row == 6
     assert ft["A5"].value == "ARQ"
     assert ft["B5"].value == "0001515156"
+    assert ft["F5"].value == "10-Q | Item 2 MD&A"
+    assert str(ft["K5"].value).startswith('=HYPERLINK("https://www.sec.gov/')
     assert ft["A6"].value is None  # LAZR delisted ticker blanked in trail too!
+    assert ft["F6"].value == "8-K | Item 1.03 (Bankruptcy)"
     assert "Chapter 11" in str(ft["I6"].value)
     assert str(ft["K6"].value).startswith('=HYPERLINK("https://www.sec.gov/')
     # evidence_snippet from arc_finder renders cleanly in Operational Mechanics (Col P)
