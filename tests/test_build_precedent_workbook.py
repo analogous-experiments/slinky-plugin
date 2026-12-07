@@ -1905,3 +1905,473 @@ def test_luminar_bankruptcy_precedence_and_purecycle_non_reversal_contraction() 
         )
         == "Expansion → Defensive → Contraction (reversed)"
     )
+
+
+# ── 9. Workstream 4: Curated Multi-Arc, Merge Integrity, Block 1 & Parity ───
+
+
+def test_curated_multi_arc_same_issuer_survives_and_drops_are_reported(tmp_path: Path) -> None:
+    """BUG-1.1: Curated mode keeps distinct arc_ids for the same company and reports drops."""
+    curated_payload: dict[str, Any] = {
+        "query": "SiC wafer fab expansion and Chapter 11 restructuring precedents",
+        "anchor_context": {
+            "company_name": "PureCycle Technologies, Inc.",
+            "company_ticker": "PCT",
+            "cik": "0001830033",
+            "sic_code": "2821",
+            "sic_industry": "Plastics Materials & Resins",
+            "baseline_industry": ["specialty_chemicals", "advanced_materials"],
+        },
+        "arcs": [
+            {
+                "arc_id": 9001,
+                "company_ticker": "WOLF",
+                "company_name": "Wolfspeed, Inc.",
+                "company_cik": "895419",
+                "sic_code": "3674",
+                "sic_industry": "Semiconductors & Related Devices",
+                "match_domain": "cross",
+                "start_date": "2022-04-01",
+                "end_date": "2024-11-15",
+                "compressed_label": "Mohawk Valley 200mm SiC Fab Ramp (Expanded)",
+                "mechanism": "capacity_expansion",
+                "execution_vehicle": "operational_rollout",
+                "catalyst": "commercial_scaling",
+                "episode_state": "Dormant (>12m)",
+                "trajectory_shape": "Expansion → Contraction (contracted)",
+                "narrative_summary": "Commissioned 200mm SiC fab at Mohawk Valley with slow utilization ramp.",
+            },
+            {
+                "arc_id": "9001",  # Identical arc_id as str -> must dedup without stripping trail
+                "company_ticker": "WOLF",
+                "company_name": "Wolfspeed, Inc.",
+                "company_cik": "895419",
+                "compressed_label": "Duplicate copy of 9001",
+            },
+            {
+                "arc_id": 9002,
+                "company_ticker": "WOLF",
+                "company_name": "Wolfspeed, Inc.",
+                "company_cik": "895419",
+                "sic_code": "3674",
+                "sic_industry": "Semiconductors & Related Devices",
+                "match_domain": "cross",
+                "start_date": "2025-03-01",
+                "end_date": "2025-06-30",
+                "compressed_label": "Prepackaged Chapter 11 Debt Restructuring (Bankruptcy)",
+                "mechanism": "organic_restructuring",
+                "execution_vehicle": "organizational_restructuring",
+                "catalyst": "liquidity_pressure",
+                "episode_state": "Wind-Down / Abandoned",
+                "trajectory_shape": "Contraction (reversed)",
+                "has_reversal": True,
+                "factual_milestones": ["8-K 1.03 Bankruptcy"],
+                "narrative_summary": "Entered restructuring support agreement to cut $4.6B of debt.",
+            },
+            {
+                "arc_id": 9003,
+                "company_ticker": "PCT",
+                "company_name": "PureCycle Technologies, Inc.",
+                "company_cik": "0001830033",
+                "compressed_label": "Self-Precedent Anchor Arc Must Be Stripped",
+            },
+        ],
+        "arc_details": [
+            {
+                "arc_id": "9001",
+                "situations": [
+                    {
+                        "filed_at": "2024-11-15",
+                        "filing_type": "10-Q",
+                        "item_type": "Item 2 MD&A",
+                        "action": "Reported 20% utilization at Mohawk Valley 200mm fab.",
+                        "motivation": "Qualify automotive SiC wafer substrates.",
+                        "accession_number": "0000895419-24-000088",
+                        "url": "https://www.sec.gov/Archives/edgar/data/895419/000089541924000088/wolf-10q.htm",
+                    }
+                ],
+            },
+            {
+                "arc_id": 9002,
+                "situations": [
+                    {
+                        "filed_at": "2025-06-30",
+                        "filing_type": "8-K",
+                        "item_type": "Item 1.03",
+                        "factual_milestone": "8-K 1.03 Bankruptcy",
+                        "action": "Filed prepackaged Chapter 11 petitions in Southern District of Texas.",
+                        "motivation": "De-lever capital structure following fab ramp cash burn.",
+                        "accession_number": "0000895419-25-000042",
+                        "url": "https://www.sec.gov/Archives/edgar/data/895419/000089541925000042/wolf-8k.htm",
+                    }
+                ],
+            },
+        ],
+    }
+
+    out_path = tmp_path / "curated_multi_arc.xlsx"
+    summary = bpw.build_precedent_workbook(curated_payload, out_path)
+    assert summary["precedent_count"] == 2
+    assert summary["dropped_count"] == 2  # Self-precedent 9003 + duplicate 9001
+    assert set(summary["dropped_arc_ids"]) == {"9001", "9003"}
+    assert summary["filing_trail_count"] == 2
+
+    wb = openpyxl.load_workbook(out_path)
+    _assert_zero_synthetic_outcome_artifacts(wb)
+
+    pm = wb["Precedent Matrix"]
+    assert pm.max_row == 6  # Header row 4 + both Wolfspeed rows 5..6
+    assert pm["D5"].value == "Wolfspeed, Inc."
+    assert pm["D6"].value == "Wolfspeed, Inc."
+    assert pm["J5"].value == "Mohawk Valley 200mm SiC Fab Ramp"
+    assert pm["J6"].value == "Prepackaged Chapter 11 Debt Restructuring"
+
+    # Both Wolfspeed episodes survive in SEC Filing Trail (kept 9001 trail NOT stripped!)
+    ft = wb["SEC Filing Trail"]
+    assert ft.max_row == 6
+    assert "Mohawk Valley" in str(ft["I5"].value)
+    assert "Chapter 11" in str(ft["I6"].value)
+
+    # Condition Scorecard renders anchor company_name / company_ticker and humanized list baseline_industry
+    sc = wb["Condition Scorecard"]
+    assert sc["B6"].value == "PureCycle Technologies, Inc."
+    assert sc["C6"].value == "PCT"
+    assert sc["B9"].value == "Specialty Chemicals, Advanced Materials"
+    assert "[" not in str(sc["A2"].value)
+
+    # Raw matrix_export mode still deduplicates duplicate companies by default and reports drops,
+    # while allow_multi_arc_per_issuer=True (CLI --allow-multi-arc-per-issuer) preserves both.
+    raw_matrix_payload: dict[str, Any] = {
+        "matrix_export": {
+            "cohort_header": {"title": "Raw Matrix Export Multi-Arc Test"},
+            "precedent_rows": [
+                {
+                    "arc_id": 9001,
+                    "ticker": "WOLF",
+                    "cik": "0000895419",
+                    "company": "Wolfspeed, Inc.",
+                    "episode_state": "Dormant (>12m)",
+                },
+                {
+                    "arc_id": 9002,
+                    "ticker": "WOLF",
+                    "cik": "0000895419",
+                    "company": "Wolfspeed, Inc.",
+                    "episode_state": "Wind-Down / Abandoned",
+                },
+                {
+                    "arc_id": 9010,
+                    "ticker": "ON",
+                    "cik": "0001097864",
+                    "company": "ON Semiconductor Corporation",
+                    "episode_state": "Active (<12m)",
+                },
+            ],
+        }
+    }
+    raw_out = tmp_path / "raw_dedup.xlsx"
+    raw_summary = bpw.build_precedent_workbook(raw_matrix_payload, raw_out)
+    assert raw_summary["precedent_count"] == 2
+    assert raw_summary["dropped_count"] == 1
+    assert raw_summary["dropped_arc_ids"] == ["9002"]
+
+    multi_out = tmp_path / "raw_multi.xlsx"
+    multi_summary = bpw.build_precedent_workbook(
+        raw_matrix_payload,
+        multi_out,
+        allow_multi_arc_per_issuer=True,
+    )
+    assert multi_summary["precedent_count"] == 3
+    assert multi_summary["dropped_count"] == 0
+    assert multi_summary["dropped_arc_ids"] == []
+
+    # Verify CLI --allow-multi-arc-per-issuer flag + JSON summary stdout parity
+    cli_in = tmp_path / "raw_matrix_payload.json"
+    cli_out = tmp_path / "cli_multi.xlsx"
+    cli_in.write_text(json.dumps(raw_matrix_payload), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--input",
+            str(cli_in),
+            "--output",
+            str(cli_out),
+            "--allow-multi-arc-per-issuer",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    cli_summary = json.loads(proc.stdout)
+    assert cli_summary["precedent_count"] == 3
+    assert cli_summary["dropped_count"] == 0
+    assert cli_summary["dropped_arc_ids"] == []
+
+
+def test_curated_cohort_summary_block1_rows_6_to_9_reconcile_without_blanks() -> None:
+    """BUG-2.1: Curated Cohort Summary rows 6-9 are never blank and reconcile 1:1 with Matrix."""
+    payload: dict[str, Any] = {
+        "cohort_header": {"title": "Curated Partial Header Cohort"},
+        "arcs": [
+            {
+                "arc_id": 9201,
+                "company_ticker": "ARQ",
+                "company_name": "Arq, Inc.",
+                "company_cik": "1515156",
+                "episode_state": "Active (<12m)",
+            },
+            {
+                "arc_id": 9202,
+                "company_ticker": "WOLF",
+                "company_name": "Wolfspeed, Inc.",
+                "company_cik": "895419",
+                "episode_state": "Dormant (>12m)",
+            },
+            {
+                "arc_id": 9203,
+                "company_ticker": "LAZR",
+                "company_name": "Luminar Technologies, Inc.",
+                "company_cik": "1758057",
+                "is_delisted_backfill": True,
+                "episode_state": "Wind-Down / Abandoned",
+            },
+        ],
+    }
+
+    wb = bpw.compile_precedent_workbook(payload)
+    cs = wb["Cohort Summary"]
+    # Row 6 = total count from len(precedent_rows); Rows 7-9 = live =COUNTIF formulas on Col N
+    assert cs["B6"].value == 3
+    assert cs["B7"].value == '=COUNTIF(\'Precedent Matrix\'!$N$5:$N$7, "Active (<12m)")'
+    assert cs["B8"].value == '=COUNTIF(\'Precedent Matrix\'!$N$5:$N$7, "Dormant (>12m)")'
+    assert cs["B9"].value == (
+        '=COUNTIF(\'Precedent Matrix\'!$N$5:$N$7, "Reversed / Unwound")+'
+        'COUNTIF(\'Precedent Matrix\'!$N$5:$N$7, "Merged / Acquired")+'
+        'COUNTIF(\'Precedent Matrix\'!$N$5:$N$7, "Wind-Down / Abandoned")+'
+        'COUNTIF(\'Precedent Matrix\'!$N$5:$N$7, "Factual 8-K Event")'
+    )
+    for row_idx in (6, 7, 8, 9):
+        assert cs[f"A{row_idx}"].value is not None
+        assert cs[f"B{row_idx}"].value is not None
+        assert cs[f"C{row_idx}"].value is not None
+        assert cs[f"D{row_idx}"].value is not None
+    # Cross-sheet formula cells in B7:B9 use Wall Street green font (#008000)
+    for row_idx in (7, 8, 9):
+        assert cs[f"B{row_idx}"].font.color.rgb.endswith("008000")
+
+    # Also verify fallback to cohort_base_rates when cohort_header is absent
+    base_rates_payload: dict[str, Any] = {
+        "cohort_base_rates": {
+            "title": "Base Rates Fallback Cohort",
+            "total_matching_arcs": 25,
+            "concluded_outcomes": 7,
+            "ongoing_breakdown": {
+                "active_recent_lt_365d": 10,
+                "stale_dormant_gt_365d": 8,
+            },
+        },
+        "arcs": payload["arcs"],
+    }
+    wb_br = bpw.compile_precedent_workbook(base_rates_payload)
+    cs_br = wb_br["Cohort Summary"]
+    assert [cs_br[f"B{r}"].value for r in (6, 7, 8, 9)] == [25, 10, 8, 7]
+
+
+def test_arc_details_merge_preserves_full_situations_narrative_and_filing_parity() -> None:
+    """BUG-1.2, 1.3, 3.2, 3.3: Merge never clobbers details, appends extra details, keeps URL/date parity."""
+    payload: dict[str, Any] = {
+        "arcs": [
+            {
+                "arc_id": 9301,  # int in arcs vs str "9301" in arc_details
+                "company_ticker": "ENVX",
+                "company_name": "Enovix Corporation",
+                "company_cik": "1828318",
+                "compressed_label": "Fab2 Ramp",
+                "narrative_summary": "",  # Empty string must NOT clobber detail_arc narrative_summary
+                "edgar_url": "https://www.sec.gov/Archives/edgar/data/1828318/000182831823000001/stale-10k.htm",
+                "situations": [
+                    {
+                        "filed_at": "2024-02-01",
+                        "filing_type": "10-K",
+                        "action": "Truncated 1-item preview that must not overwrite 3-item detail list.",
+                    }
+                ],
+                "episode_state": "Active (<12m)",
+            },
+            {
+                "arc_id": 9303,
+                "company_ticker": "FALL",
+                "company_name": "Fallback Source URLs Corp.",
+                "company_cik": "1999001",
+                "source_urls": [
+                    "https://www.sec.gov/Archives/edgar/data/1999001/000199900125000001/fall-10k.htm"
+                ],
+                "episode_state": "Active (<12m)",
+                "narrative_summary": "Demonstrates arc-level source_urls[0] fallback when situations carry no URL.",
+            },
+        ],
+        "arc_details": [
+            {
+                "arc_id": "9301",
+                "compressed_label": "Fab2 Malaysia High-Volume Battery Line Commissioning",
+                "narrative_summary": "Commissioned Fab2 Agility and High-Volume lines in Malaysia after Fremont retooling.",
+                # Unsorted situations + latest filing has NO URL -> primary filing must pick 2025-11-05 10-Q
+                "situations": [
+                    {
+                        "filed_at": "2025-11-05",
+                        "filing_type": "10-Q",
+                        "item_type": "Item 2 MD&A",
+                        "action": "Completed Fab2 SAT milestone and shipped smartphone qualification samples.",
+                        "motivation": "Scale high-volume cell manufacturing in Malaysia.",
+                        "accession_number": "0001828318-25-000077",
+                        "url": "https://www.sec.gov/Archives/edgar/data/1828318/000182831825000077/envx-10q.htm",
+                    },
+                    {
+                        "filed_at": "2024-05-01",
+                        "filing_type": "8-K",
+                        "item_type": "Item 2.05",
+                        "factual_milestone": "8-K 2.05 Restructuring",
+                        "action": "Transitioned Fremont R&D line to focus capital on Fab2 Malaysia.",
+                        "motivation": "Reduce US fixed manufacturing overhead.",
+                        "accession_number": "0001828318-24-000033",
+                        "url": "https://www.sec.gov/Archives/edgar/data/1828318/000182831824000033/envx-8k.htm",
+                    },
+                    {
+                        "filed_at": "2026-01-20",
+                        "filing_type": "8-K",
+                        "action": "URL-less follow-up update should not mismatch primary_sec_url.",
+                        "url": None,
+                    },
+                ],
+            },
+            {
+                "arc_id": "9302",  # NOT present in arcs -> must be appended, never discarded!
+                "company_ticker": "SLDP",
+                "company_name": "Solid Power, Inc.",
+                "company_cik": "1844862",
+                "compressed_label": "Electrolyte Pilot Line Scale-Up",
+                "narrative_summary": "Expanded sulfide electrolyte pilot capacity for automotive OEM sampling.",
+                "episode_state": "Active (<12m)",
+                "situations": [
+                    {
+                        "filed_at": "2025-08-07",
+                        "filing_type": "10-Q",
+                        "item_type": "Item 2 MD&A",
+                        "action": "Commissioned continuous electrolyte manufacturing line.",
+                        "motivation": "Meet BMW and SK On validation volumes.",
+                        "accession_number": "0001844862-25-000055",
+                        "url": "https://www.sec.gov/Archives/edgar/data/1844862/000184486225000055/sldp-10q.htm",
+                    }
+                ],
+            },
+        ],
+    }
+
+    wb = bpw.compile_precedent_workbook(payload)
+    pm = wb["Precedent Matrix"]
+    assert pm.max_row == 7  # 9301, 9303, plus appended 9302
+
+    # 9301 kept longer compressed_label, full narrative_summary, and matched 2025-11-05 10-Q URL + label
+    assert pm["J5"].value == "Fab2 Malaysia High-Volume Battery Line Commissioning"
+    assert "Fab2 Agility" in str(pm["P5"].value)
+    assert (
+        pm["R5"].value
+        == '=HYPERLINK("https://www.sec.gov/Archives/edgar/data/1828318/000182831825000077/envx-10q.htm","10-Q (2025-11-05)")'
+    )
+
+    # 9303 fell back to source_urls[0]
+    assert "fall-10k.htm" in str(pm["R6"].value)
+
+    # 9302 (only in arc_details) was appended cleanly
+    assert pm["A7"].value == "SLDP"
+    assert pm["D7"].value == "Solid Power, Inc."
+    assert "sulfide electrolyte" in str(pm["P7"].value)
+
+    # SEC Filing Trail has all 3 chronological 9301 situations + 1 situation for 9302
+    ft = wb["SEC Filing Trail"]
+    assert ft.max_row == 8
+    assert [ft[f"E{r}"].value for r in (5, 6, 7)] == [
+        date(2024, 5, 1),
+        date(2025, 11, 5),
+        date(2026, 1, 20),
+    ]
+    assert ft["A8"].value == "SLDP"
+
+
+def test_listing_status_parity_and_legacy_outcome_regex_hardening() -> None:
+    """BUG-3.7, 3.8 & regex hardening: delisted badge parity + zero legacy outcome suffix/subtitle leaks."""
+    # 1. Listing Status parity: row with blanked delisted ticker via CIK propagation NEVER shows Active
+    payload: dict[str, Any] = {
+        "matrix_export": {
+            "cohort_header": {
+                "title": "Legacy Subtitle Scrubbing Verification",
+                "subtitle": "140 cases · Expanded · Ongoing",
+            },
+            "precedent_rows": [
+                {
+                    "arc_id": 9401,
+                    "ticker": "OLDT",
+                    "cik": "0001888111",
+                    "listing_status": "Active",  # Stale upstream label contradicted by trail delisting
+                    "company": "OldTech Acquired Corp.",
+                    "case_label": "Cloud Migration (Expanded)",
+                    "episode_state": "Merged / Acquired",
+                },
+            ],
+            "filing_trail_rows": [
+                {
+                    "arc_id": 9401,
+                    "ticker": "OLDT",
+                    "clean_ticker": None,
+                    "cik": "0001888111",
+                    "company": "OldTech Acquired Corp.",
+                    "filing_date": "2024-05-01",
+                    "form_and_section": "8-K | Item 3.01",
+                    "action": "Delisted from Nasdaq following acquisition.",
+                }
+            ],
+        }
+    }
+    wb = bpw.compile_precedent_workbook(payload)
+    _assert_zero_synthetic_outcome_artifacts(wb)
+
+    pm = wb["Precedent Matrix"]
+    assert pm["A5"].value is None
+    assert pm["C5"].value == "Delisted / Acquired"
+    assert pm["J5"].value == "Cloud Migration"
+
+    cs = wb["Cohort Summary"]
+    assert "Expanded · Ongoing" not in str(cs["A2"].value)
+    assert "Episode State" in str(cs["A2"].value)
+
+    # 2. Direct unit checks on hardened suffix/prefix/subtitle regexes & humanize_label list handling
+    for raw_label, expected in (
+        ("Fab Expansion (Success)", "Fab Expansion"),
+        ("Fab Expansion (Expanded)", "Fab Expansion"),
+        ("Plant Closure (Wind-Down / Abandoned)", "Plant Closure"),
+        ("Take Private (Merged / Acquired)", "Take Private"),
+        ("Asset Sale (Acquired)", "Asset Sale"),
+        ("JV Exit (Terminated)", "JV Exit"),
+        ("Price Reset (Unwound)", "Price Reset"),
+        ("Tier Shift (Reversed)", "Tier Shift"),
+        ("Debt Restructuring (Bankruptcy)", "Debt Restructuring"),
+    ):
+        assert bpw.format_case_label({"case_label": raw_label}) == expected
+
+    assert bpw._sanitize_cohort_subtitle("Expanded · Ongoing", "CLEAN_FALLBACK") == "CLEAN_FALLBACK"
+    assert bpw._sanitize_cohort_subtitle("45 cases · Expanded · Merged", "CLEAN_FALLBACK") == "CLEAN_FALLBACK"
+    assert (
+        bpw.humanize_label(["specialty_chemicals", "data_infrastructure"])
+        == "Specialty Chemicals, Data Infrastructure"
+    )
+
+    # 3. SKILL.md standardization checks
+    skill_text = SKILL_MD_PATH.read_text(encoding="utf-8")
+    assert "Condition Ledger" not in skill_text
+    assert "Condition Scorecard" in skill_text
+    for canonical_ind in ('"semiconductor"', '"enterprise_software_development"', '"data_infrastructure"'):
+        assert canonical_ind in skill_text
+    assert "preserving multiple distinct `arc_id` episodes per issuer" in skill_text
+    assert "legacy `evidence_quotes` only when present on older filings" in skill_text
+
