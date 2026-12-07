@@ -2375,3 +2375,361 @@ def test_listing_status_parity_and_legacy_outcome_regex_hardening() -> None:
     assert "preserving multiple distinct `arc_id` episodes per issuer" in skill_text
     assert "legacy `evidence_quotes` only when present on older filings" in skill_text
 
+
+# ── 10. Workstream B: Canonical Issuer Status, 8-K 1.02 & 4-Digit SIC ────────
+
+
+def test_canonical_issuer_status_subsequent_event_and_cohort_summary_reconciliation() -> None:
+    """Active (Post-Ch. 11) + issuer_subsequent_event render cleanly and reconcile 1:1 in Cohort Summary."""
+    payload: dict[str, Any] = {
+        "anchor_context": {
+            "ticker": "AMKR",
+            "cik": "0001047127",
+            "company": "Amkor Technology, Inc.",
+            "sic_code": "3674",
+            "sic_industry": "Semiconductors & Related Devices",
+            "baseline_industry": ["semiconductor"],
+            "revenue_m": 6300.0,
+        },
+        "arcs": [
+            {
+                "arc_id": 9501,
+                "company_ticker": "WOLF",
+                "company_name": "Wolfspeed, Inc.",
+                "company_cik": "895419",
+                "issuer_status": "Active (Post-Ch. 11)",
+                "listing_status": "Active",  # Legacy flat value must NOT overwrite canonical issuer_status
+                "terminal_event_type": "8-K 1.03 Bankruptcy",
+                "terminal_event_date": "2025-09-30",
+                "issuer_subsequent_event": "8-K 1.03 Bankruptcy (2025-09-30)",
+                "activity_status": "Dormant (>12m)",
+                "sic_code": "3674",
+                "sic_industry": "Semiconductors & Related Devices",
+                "start_date": "2022-04-01",
+                "end_date": "2024-11-15",
+                "compressed_label": "Mohawk Valley 200mm SiC Fab Build",
+                "trajectory_shape": "Expansion (steady)",
+                "has_reversal": False,
+                "narrative_summary": "Built 200mm SiC wafer fab in Mohawk Valley prior to Chapter 11 restructuring.",
+            },
+            {
+                "arc_id": 9502,
+                "company_ticker": "LAZR",
+                "company_name": "Luminar Technologies, Inc.",
+                "company_cik": "1758057",
+                "issuer_status": "Bankrupt / Delisted",
+                "sic_code": "3714",
+                "sic_industry": "Motor Vehicle Parts & Accessories",
+                "start_date": "2023-01-01",
+                "end_date": "2025-12-18",
+                "compressed_label": "Series Production Contract Manufacturing",
+                "trajectory_shape": "Expansion → Contraction (reversed)",
+                "has_reversal": True,
+                "factual_milestones": ["8-K 1.03 Bankruptcy"],
+                "narrative_summary": "Filed Chapter 11 and ran 363 asset sale process.",
+            },
+            {
+                "arc_id": 9503,
+                "company_ticker": "CTXS",
+                "company_name": "Citrix Systems, Inc.",
+                "company_cik": "877890",
+                "issuer_status": "Acquired / Delisted",
+                "sic_code": "7372",
+                "sic_industry": "Prepackaged Software",
+                "start_date": "2020-01-01",
+                "end_date": "2022-09-30",
+                "compressed_label": "Cloud Subscription Transition",
+                "episode_state": "Merged / Acquired",
+                "trajectory_shape": "Expansion (steady)",
+            },
+            {
+                "arc_id": 9504,
+                "company_ticker": "ON",
+                "company_name": "ON Semiconductor Corporation",
+                "company_cik": "1097864",
+                "issuer_status": "Active",
+                "activity_status": "Active (<12m)",
+                "sic_code": "3674",
+                "sic_industry": "Semiconductors & Related Devices",
+                "start_date": "2022-06-01",
+                "end_date": "2026-02-15",
+                "compressed_label": "SiC Wafer Capacity Expansion",
+                "trajectory_shape": "Expansion (steady)",
+            },
+            {
+                "arc_id": 9505,
+                "company_ticker": "OLDX",
+                "company_name": "Legacy Delisted Corp.",
+                "company_cik": "1900001",
+                "issuer_status": "Delisted",
+                "sic_code": "3699",
+                "sic_industry": "Electrical Machinery & Equipment",
+                "start_date": "2021-01-01",
+                "end_date": "2024-01-15",
+                "compressed_label": "Legacy Packaging Line",
+                "terminal_event_type": "8-K 3.01 Delisting",
+                "terminal_event_date": "2024-08-01",
+                "trajectory_shape": "Expansion (steady)",
+            },
+        ],
+    }
+
+    normalized = bpw.normalize_workbook_payload(payload)
+    wolf_row = normalized.precedent_rows[0]
+    assert wolf_row["issuer_status"] == "Active (Post-Ch. 11)"
+    assert wolf_row["activity_status"] == "Dormant (>12m)"
+    assert wolf_row["issuer_subsequent_event"] == "8-K 1.03 Bankruptcy (2025-09-30)"
+    assert wolf_row["terminal_event_type"] == "8-K 1.03 Bankruptcy"
+    assert wolf_row["terminal_event_date"] == "2025-09-30"
+
+    wb = bpw.compile_precedent_workbook(payload)
+    pm = wb["Precedent Matrix"]
+
+    # Row 5 (Wolfspeed): active ticker preserved, status NOT flattened to plain Active,
+    # and issuer_subsequent_event appended clearly in Trajectory & Milestones
+    assert pm["A5"].value == "WOLF"
+    assert pm["C5"].value == "Active (Post-Ch. 11)"
+    assert pm["N5"].value == "Dormant (>12m)"
+    assert pm["O5"].value == "Expansion (steady) · Issuer: 8-K 1.03 Bankruptcy (2025-09-30)"
+
+    # Row 6 (Luminar): Bankrupt / Delisted preserved & ticker blanked
+    assert pm["A6"].value is None
+    assert pm["C6"].value == "Bankrupt / Delisted"
+
+    # Row 7 (Citrix): Acquired / Delisted preserved & ticker blanked
+    assert pm["A7"].value is None
+    assert pm["C7"].value == "Acquired / Delisted"
+
+    # Row 8 (ON Semi): plain Active preserved & ticker intact
+    assert pm["A8"].value == "ON"
+    assert pm["C8"].value == "Active"
+    assert pm["N8"].value == "Active (<12m)"
+
+    # Row 9 (OLDX): Delisted preserved, ticker blanked, and subsequent terminal_event synthesized
+    assert pm["A9"].value is None
+    assert pm["C9"].value == "Delisted"
+    assert pm["O9"].value == "Expansion (steady) · Issuer: 8-K 3.01 Delisting (2024-08-01)"
+
+    # Cohort Summary Listing Status Mix covers every distinct status in Precedent Matrix 1:1
+    cs = wb["Cohort Summary"]
+    listing_banner_row = next(
+        r
+        for r in range(1, cs.max_row + 1)
+        if isinstance(cs[f"A{r}"].value, str) and cs[f"A{r}"].value.startswith("Listing Status Mix")
+    )
+    first_ls_row = listing_banner_row + 2
+    ls_labels: list[str] = []
+    ls_formulas: list[str] = []
+    cur = first_ls_row
+    while cs[f"A{cur}"].value != "Total Loaded Precedents":
+        ls_labels.append(str(cs[f"A{cur}"].value))
+        ls_formulas.append(str(cs[f"B{cur}"].value))
+        cur += 1
+    total_ls_row = cur
+
+    matrix_statuses = [str(pm[f"C{r}"].value) for r in range(5, 10)]
+    assert set(matrix_statuses).issubset(set(ls_labels))
+    assert "Active (Post-Ch. 11)" in ls_labels
+    assert "Bankrupt / Delisted" in ls_labels
+    assert "Acquired / Delisted" in ls_labels
+    assert "Delisted" in ls_labels
+    for label, formula in zip(ls_labels, ls_formulas, strict=True):
+        assert formula == f'=COUNTIF(\'Precedent Matrix\'!$C$5:$C$9, "{label}")'
+    assert cs[f"B{total_ls_row}"].value == f"=SUM(B{first_ls_row}:B{total_ls_row - 1})"
+    # Simulated SUM across exact COUNTIF buckets reconciles 1:1 with len(precedent_rows) == 5
+    reconciled_total = sum(matrix_statuses.count(lbl) for lbl in ls_labels)
+    assert reconciled_total == len(payload["arcs"]) == 5
+
+    # Idempotence: already-present Issuer: note is never duplicated
+    assert (
+        bpw.format_trajectory_and_milestones(
+            {
+                "trajectory_and_milestones": "Expansion (steady) · Issuer: 8-K 1.03 Bankruptcy (2025-09-30)",
+                "issuer_subsequent_event": "8-K 1.03 Bankruptcy (2025-09-30)",
+            }
+        )
+        == "Expansion (steady) · Issuer: 8-K 1.03 Bankruptcy (2025-09-30)"
+    )
+
+
+def test_8k_102_not_auto_classified_as_reversed_unwound() -> None:
+    """8-K 1.02 Contract Terminated stays a neutral factual milestone, never auto-reversed."""
+    ref = date(2026, 3, 15)
+
+    # 1. Pure 8-K 1.02 without reversal evidence -> Factual 8-K Event (never Reversed / Unwound)
+    row_102 = {
+        "company": "Amkor Technology, Inc.",
+        "end_date": "2026-01-10",
+        "trajectory_shape": "Expansion (steady)",
+        "has_reversal": False,
+        "factual_milestones": ["8-K 1.02 Contract Terminated"],
+    }
+    assert bpw.resolve_episode_state(row_102, reference_date=ref) == "Factual 8-K Event"
+    assert bpw.format_trajectory_and_milestones(row_102, reference_date=ref) == (
+        "Expansion (steady) · 8-K 1.02 Contract Terminated"
+    )
+
+    # 2. Stale upstream episode_state="Reversed / Unwound" caused solely by 8-K 1.02 is corrected
+    stale_102 = {
+        **row_102,
+        "episode_state": "Reversed / Unwound",
+    }
+    assert bpw.resolve_episode_state(stale_102, reference_date=ref) == "Factual 8-K Event"
+
+    # 3. Genuine reversal alongside 8-K 1.02 still resolves to Reversed / Unwound
+    genuine_rev_102 = {
+        **row_102,
+        "has_reversal": True,
+    }
+    assert bpw.resolve_episode_state(genuine_rev_102, reference_date=ref) == "Reversed / Unwound"
+
+    # 4. Adverse/terminal 8-K signals retain their severity (1.03, 3.01, 2.06, 2.05)
+    assert (
+        bpw.resolve_episode_state(
+            {"company": "Bankrupt Co", "factual_milestones": ["8-K 1.03 Bankruptcy"]},
+            reference_date=ref,
+        )
+        == "Wind-Down / Abandoned"
+    )
+    assert (
+        bpw.resolve_episode_state(
+            {"company": "Delist Co", "factual_milestones": ["8-K 3.01 Delisting"]},
+            reference_date=ref,
+        )
+        == "Wind-Down / Abandoned"
+    )
+    assert (
+        bpw.resolve_episode_state(
+            {"company": "Impair Co", "factual_milestones": ["8-K 2.06 Impairment"]},
+            reference_date=ref,
+        )
+        == "Reversed / Unwound"
+    )
+    assert (
+        bpw.resolve_episode_state(
+            {"company": "Restruct Co", "factual_milestones": ["8-K 2.05 Restructuring"]},
+            reference_date=ref,
+        )
+        == "Factual 8-K Event"
+    )
+
+
+def test_infer_domain_from_anchor_exact_4digit_sic_never_lumps_2digit_prefix() -> None:
+    """2-digit SIC 36xx (3674 vs 3699) must be Outside-Industry; exact 4-digit 3674 is Direct Peer."""
+    amkr_anchor = {
+        "ticker": "AMKR",
+        "cik": "0001047127",
+        "company": "Amkor Technology, Inc.",
+        "sic_code": "3674",
+        "baseline_industry": ["semiconductor", "manufacturing_industrial", "technology"],
+        "revenue_m": 6300.0,
+    }
+
+    # 3674 vs 3699 (e.g. Array Technologies / IPG Photonics) — even sharing umbrella tags -> Outside-Industry
+    assert (
+        bpw._infer_domain_from_anchor(
+            {
+                "company": "Array Technologies, Inc.",
+                "sic_code": "3699",
+                "baseline_industry": ["manufacturing_industrial", "solar_energy"],
+                "revenue_m": 900.0,
+            },
+            amkr_anchor,
+        )
+        == "Outside-Industry"
+    )
+    assert (
+        bpw._infer_domain_from_anchor(
+            {
+                "company": "IPG Photonics Corporation",
+                "sic_code": "3699",
+                "baseline_industry": ["technology", "industrial_lasers"],
+                "revenue_m": 1000.0,
+            },
+            amkr_anchor,
+        )
+        == "Outside-Industry"
+    )
+
+    # Exact 4-digit SIC match (3674 vs 3674) -> Direct Peer
+    assert (
+        bpw._infer_domain_from_anchor(
+            {
+                "company": "Wolfspeed, Inc.",
+                "sic_code": "3674",
+                "revenue_m": 800.0,
+            },
+            amkr_anchor,
+        )
+        == "Direct Peer"
+    )
+
+    # Specific non-umbrella baseline_industry overlap -> Direct Peer
+    assert (
+        bpw._infer_domain_from_anchor(
+            {
+                "company": "Semiconductor Equipment Peer",
+                "sic_code": "3559",
+                "baseline_industry": ["semiconductor"],
+                "revenue_m": 1200.0,
+            },
+            amkr_anchor,
+        )
+        == "Direct Peer"
+    )
+
+    # Sub-scale revenue (<$25M vs >=$250M anchor) -> Small-Scale Analogue even with matching SIC
+    assert (
+        bpw._infer_domain_from_anchor(
+            {
+                "company": "Micro Semi Startup",
+                "sic_code": "3674",
+                "revenue_m": 12.5,
+            },
+            amkr_anchor,
+        )
+        == "Small-Scale Analogue"
+    )
+
+    # End-to-end check inside workbook normalization (curated payload without explicit match_domain)
+    wb = bpw.compile_precedent_workbook(
+        {
+            "anchor_context": amkr_anchor,
+            "arcs": [
+                {
+                    "arc_id": 9601,
+                    "company_ticker": "ARRY",
+                    "company_name": "Array Technologies, Inc.",
+                    "company_cik": "1820721",
+                    "sic_code": "3699",
+                    "baseline_industry": ["manufacturing_industrial"],
+                    "episode_state": "Active (<12m)",
+                },
+                {
+                    "arc_id": 9602,
+                    "company_ticker": "WOLF",
+                    "company_name": "Wolfspeed, Inc.",
+                    "company_cik": "895419",
+                    "sic_code": "3674",
+                    "episode_state": "Dormant (>12m)",
+                },
+            ],
+        }
+    )
+    pm = wb["Precedent Matrix"]
+    assert pm["G5"].value == "Outside-Industry"
+    assert pm["G6"].value == "Direct Peer"
+
+
+def test_skill_md_turbopuffer_workbook_pipeline_and_issuer_status_docs() -> None:
+    """SKILL.md codifies single Turbopuffer-first workbook flow, coarse-enum warning, and issuer_status."""
+    skill_text = SKILL_MD_PATH.read_text(encoding="utf-8")
+    assert "issuer_status" in skill_text
+    assert "issuer_subsequent_event" in skill_text
+    assert "Active (Post-Ch. 11)" in skill_text
+    assert "Wolfspeed" in skill_text
+    assert "8-K 1.02" in skill_text
+    assert "grocery or auto-parts" in skill_text
+    assert "Do **not** pass coarse `mechanism` or `execution_vehicle` filters" in skill_text
+
+

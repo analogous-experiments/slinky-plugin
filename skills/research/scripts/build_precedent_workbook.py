@@ -142,7 +142,11 @@ _COMPANY_LEGAL_SUFFIX_RE = re.compile(
 )
 
 LISTING_ACTIVE_LABEL = "Active"
+LISTING_ACTIVE_POST_CH11_LABEL = "Active (Post-Ch. 11)"
 LISTING_DELISTED_LABEL = "Delisted / Acquired"
+LISTING_BANKRUPT_DELISTED_LABEL = "Bankrupt / Delisted"
+LISTING_ACQUIRED_DELISTED_LABEL = "Acquired / Delisted"
+LISTING_DELISTED_ONLY_LABEL = "Delisted"
 DELISTED_TICKER_LABEL = "DELISTED"
 
 _FINANCIAL_INPUT_KEYS: tuple[str, ...] = (
@@ -232,7 +236,11 @@ DOMAIN_BADGES: dict[str, BadgePalette] = {
 
 LISTING_STATUS_BADGES: dict[str, BadgePalette] = {
     LISTING_ACTIVE_LABEL: BADGE_EXPANDED,
+    LISTING_ACTIVE_POST_CH11_LABEL: BADGE_PIVOT,
     LISTING_DELISTED_LABEL: BADGE_DELISTED,
+    LISTING_BANKRUPT_DELISTED_LABEL: BADGE_ADVERSE,
+    LISTING_ACQUIRED_DELISTED_LABEL: BADGE_DELISTED,
+    LISTING_DELISTED_ONLY_LABEL: BADGE_DELISTED,
 }
 
 STITCH_BADGES: dict[str, BadgePalette] = {
@@ -309,6 +317,54 @@ LISTING_STATUS_CANONICAL_ROWS: tuple[tuple[str, str], ...] = (
         LISTING_DELISTED_LABEL,
         "Historical/acquired issuer — join via 10-digit CIK; blank Ticker prevents formula errors",
     ),
+)
+
+_CANONICAL_ISSUER_STATUS_MAP: dict[str, str] = {
+    "active": LISTING_ACTIVE_LABEL,
+    "active (post-ch. 11)": LISTING_ACTIVE_POST_CH11_LABEL,
+    "active (post-ch 11)": LISTING_ACTIVE_POST_CH11_LABEL,
+    "active (post-chapter 11)": LISTING_ACTIVE_POST_CH11_LABEL,
+    "active_post_ch11": LISTING_ACTIVE_POST_CH11_LABEL,
+    "bankrupt / delisted": LISTING_BANKRUPT_DELISTED_LABEL,
+    "bankrupt/delisted": LISTING_BANKRUPT_DELISTED_LABEL,
+    "bankrupt_delisted": LISTING_BANKRUPT_DELISTED_LABEL,
+    "acquired / delisted": LISTING_ACQUIRED_DELISTED_LABEL,
+    "acquired/delisted": LISTING_ACQUIRED_DELISTED_LABEL,
+    "acquired_delisted": LISTING_ACQUIRED_DELISTED_LABEL,
+    "delisted / acquired": LISTING_DELISTED_LABEL,
+    "delisted/acquired": LISTING_DELISTED_LABEL,
+    "delisted_acquired": LISTING_DELISTED_LABEL,
+    "delisted": LISTING_DELISTED_ONLY_LABEL,
+}
+
+_EXTENDED_LISTING_STATUS_NOTES: dict[str, str] = {
+    LISTING_ACTIVE_LABEL: (
+        "Joinable directly via Ticker or 10-digit CIK in FactSet, Bloomberg, or CapIQ"
+    ),
+    LISTING_ACTIVE_POST_CH11_LABEL: (
+        "Reorganized post-Ch. 11 active issuer — join via Ticker/CIK; verify pre/post-emergence continuity"
+    ),
+    LISTING_DELISTED_LABEL: (
+        "Historical/acquired issuer — join via 10-digit CIK; blank Ticker prevents formula errors"
+    ),
+    LISTING_BANKRUPT_DELISTED_LABEL: (
+        "Bankrupt/delisted issuer — join via 10-digit CIK; blank Ticker prevents formula errors"
+    ),
+    LISTING_ACQUIRED_DELISTED_LABEL: (
+        "Acquired/delisted issuer — join via 10-digit CIK; blank Ticker prevents formula errors"
+    ),
+    LISTING_DELISTED_ONLY_LABEL: (
+        "Delisted issuer — join via 10-digit CIK; blank Ticker prevents formula errors"
+    ),
+}
+
+_EXTENDED_LISTING_STATUS_ORDER: tuple[str, ...] = (
+    LISTING_ACTIVE_LABEL,
+    LISTING_ACTIVE_POST_CH11_LABEL,
+    LISTING_DELISTED_LABEL,
+    LISTING_BANKRUPT_DELISTED_LABEL,
+    LISTING_ACQUIRED_DELISTED_LABEL,
+    LISTING_DELISTED_ONLY_LABEL,
 )
 
 DOMAIN_CANONICAL_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
@@ -539,8 +595,51 @@ def resolve_domain_label(row: Mapping[str, Any]) -> str | None:
     return fallback
 
 
+def _canonicalize_issuer_status(raw: Any) -> str | None:
+    """Normalize a stored ``issuer_status`` or ``listing_status`` without flattening distinctions."""
+    cleaned = clean_optional_str(raw)
+    if cleaned is None:
+        return None
+    low = cleaned.lower()
+    mapped = _CANONICAL_ISSUER_STATUS_MAP.get(low)
+    if mapped is not None:
+        return mapped
+    if "active" in low and "inactive" not in low:
+        if any(tok in low for tok in ("post-ch", "ch. 11", "ch 11", "chapter 11", "bankrupt")):
+            return LISTING_ACTIVE_POST_CH11_LABEL
+        return LISTING_ACTIVE_LABEL
+    if "bankrupt" in low and "delist" in low:
+        return LISTING_BANKRUPT_DELISTED_LABEL
+    if "acquir" in low and "delist" in low:
+        return (
+            LISTING_ACQUIRED_DELISTED_LABEL
+            if low.find("acquir") < low.find("delist")
+            else LISTING_DELISTED_LABEL
+        )
+    if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged", "bankrupt")):
+        return LISTING_DELISTED_LABEL
+    return humanize_label(cleaned)
+
+
+def _is_delisted_status_label(label: str | None) -> bool:
+    """Return ``True`` when a status label represents a delisted/acquired/bankrupt non-active issuer."""
+    if label is None:
+        return False
+    low = label.lower()
+    if "active" in low and "inactive" not in low:
+        return False
+    return any(
+        tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged", "bankrupt")
+    )
+
+
 def _is_row_delisted(row: Mapping[str, Any]) -> bool:
     """Return ``True`` when row metadata marks the issuer as delisted, acquired, or defunct."""
+    canonical_issuer = _canonicalize_issuer_status(row.get("issuer_status"))
+    if canonical_issuer == LISTING_ACTIVE_POST_CH11_LABEL:
+        return False
+    if _is_delisted_status_label(canonical_issuer):
+        return True
     for flag_key in ("is_defunct", "is_delisted_backfill"):
         raw_flag = row.get(flag_key)
         if raw_flag is True or (
@@ -548,10 +647,8 @@ def _is_row_delisted(row: Mapping[str, Any]) -> bool:
         ):
             return True
     explicit = clean_optional_str(row.get("listing_status"))
-    if explicit is not None:
-        low = explicit.lower()
-        if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged")):
-            return True
+    if _is_delisted_status_label(explicit):
+        return True
     for key in ("clean_ticker", "ticker", "company_ticker"):
         raw_ticker = clean_optional_str(row.get(key))
         if raw_ticker is not None and raw_ticker.upper() == DELISTED_TICKER_LABEL:
@@ -612,29 +709,50 @@ def resolve_listing_status(
     delisted_ciks: frozenset[str] | set[str] | None = None,
     arc_cik_map: Mapping[Any, str] | None = None,
 ) -> str | None:
-    """Return ``"Active"`` or ``"Delisted / Acquired"`` cleanly outside the Ticker cell."""
-    if _is_row_delisted(row):
-        return LISTING_DELISTED_LABEL
+    """Return canonical corporate listing status cleanly outside the Ticker cell.
+
+    Preserves canonical stored ``issuer_status`` values (such as
+    ``"Active (Post-Ch. 11)"``, ``"Bankrupt / Delisted"``, ``"Acquired / Delisted"``,
+    ``"Delisted"``, ``"Delisted / Acquired"``, and ``"Active"``) rather than
+    flattening post-bankruptcy active or specific delisted statuses.
+    """
+    canonical_issuer = _canonicalize_issuer_status(row.get("issuer_status"))
+    canonical_listing = _canonicalize_issuer_status(row.get("listing_status"))
+
+    in_delisted_lookup = False
     if delisted_arc_ids:
         arc_id = row.get("arc_id")
         norm_id = _normalize_arc_id(arc_id)
         if (arc_id is not None and arc_id in delisted_arc_ids) or (
             norm_id is not None and norm_id in delisted_arc_ids
         ):
-            return LISTING_DELISTED_LABEL
-    if delisted_ciks:
+            in_delisted_lookup = True
+    if not in_delisted_lookup and delisted_ciks:
         cik = resolve_row_cik(row, fallback_by_arc_id=arc_cik_map)
         if cik is not None and cik in delisted_ciks:
-            return LISTING_DELISTED_LABEL
+            in_delisted_lookup = True
 
-    explicit = clean_optional_str(row.get("listing_status"))
-    if explicit is not None:
-        low = explicit.lower()
-        if "active" in low and "inactive" not in low:
-            return LISTING_ACTIVE_LABEL
-        if any(tok in low for tok in ("delist", "acquir", "defunct", "inactive", "merged")):
+    row_is_delisted = _is_row_delisted(row)
+
+    if canonical_issuer is not None:
+        if canonical_issuer == LISTING_ACTIVE_POST_CH11_LABEL:
+            return LISTING_ACTIVE_POST_CH11_LABEL
+        if _is_delisted_status_label(canonical_issuer):
+            return canonical_issuer
+        if canonical_issuer == LISTING_ACTIVE_LABEL and (row_is_delisted or in_delisted_lookup):
             return LISTING_DELISTED_LABEL
-        return humanize_label(explicit)
+        return canonical_issuer
+
+    if canonical_listing == LISTING_ACTIVE_POST_CH11_LABEL:
+        return LISTING_ACTIVE_POST_CH11_LABEL
+    if _is_delisted_status_label(canonical_listing):
+        return canonical_listing
+
+    if row_is_delisted or in_delisted_lookup:
+        return LISTING_DELISTED_LABEL
+
+    if canonical_listing is not None:
+        return canonical_listing
 
     if (
         format_clean_ticker(
@@ -806,22 +924,42 @@ def compress_trajectory_sequence(raw_sequence: Any) -> str | None:
     return f"{shape_core} (inflected)"
 
 
+_ADVERSE_8K_TOKENS: tuple[str, ...] = ("8-k 1.03", "8-k 2.05", "8-k 2.06", "8-k 3.01")
+
+
+def _is_spurious_102_only_reversal(
+    row: Mapping[str, Any],
+    milestone_blob: str,
+    traj_text: str,
+    legacy_res: str,
+) -> bool:
+    """Return ``True`` when an upstream ``Reversed / Unwound`` tag came solely from 8-K 1.02."""
+    return (
+        row.get("has_reversal") is False
+        and "8-k 1.02" in milestone_blob
+        and not any(tok in milestone_blob for tok in _ADVERSE_8K_TOKENS)
+        and "reversed" not in traj_text
+        and "unwound" not in traj_text
+        and not any(tok in legacy_res for tok in ("fail", "revers", "unwound"))
+    )
+
+
 def resolve_episode_state(
     row: Mapping[str, Any],
     *,
     reference_date: date | None = None,
 ) -> str | None:
-    """Resolve one of the 6 canonical factual ``Episode State`` badges."""
-    explicit = clean_optional_str(row.get("episode_state"))
-    if explicit is not None:
-        matched = _EPISODE_STATE_ALIAS_MAP.get(explicit.lower())
-        if matched is not None:
-            return matched
+    """Resolve one of the 6 canonical factual ``Episode State`` badges.
 
+    Consumes canonical stored ``activity_status`` when present, keeps ``8-K 1.02``
+    as a neutral factual milestone (never auto-classified as ``Reversed / Unwound``),
+    and retains ``8-K 1.03`` / ``3.01`` / ``2.06`` / ``2.05`` as adverse/terminal signals.
+    """
     has_reversal = row.get("has_reversal") is True
     milestones = normalize_factual_milestones(row.get("factual_milestones"))
     milestone_blob = " ".join(m.lower() for m in milestones)
     status = (clean_optional_str(row.get("status")) or "").lower()
+    activity_status = (clean_optional_str(row.get("activity_status")) or "").lower()
     legacy_res = (
         clean_optional_str(row.get("resolution_type"))
         or clean_optional_str(row.get("outcome_label"))
@@ -833,9 +971,20 @@ def resolve_episode_state(
         or ""
     ).lower()
 
+    explicit = clean_optional_str(row.get("episode_state"))
+    if explicit is not None:
+        matched = _EPISODE_STATE_ALIAS_MAP.get(explicit.lower())
+        if matched is not None:
+            if matched == EPISODE_STATE_REVERSED and _is_spurious_102_only_reversal(
+                row, milestone_blob, traj_text, legacy_res
+            ):
+                return EPISODE_STATE_8K
+            return matched
+
     if (
         any(tok in legacy_res for tok in ("abandon", "wind-down", "wind_down", "terminat", "bankrupt"))
         or any(tok in status for tok in ("abandon", "wind-down", "wind_down", "terminat", "bankrupt"))
+        or any(tok in activity_status for tok in ("abandon", "wind-down", "wind_down", "terminat", "bankrupt"))
         or "8-k 1.03" in milestone_blob
         or "8-k 3.01" in milestone_blob
     ):
@@ -844,6 +993,7 @@ def resolve_episode_state(
     if (
         any(tok in legacy_res for tok in ("merged", "acquir"))
         or any(tok in status for tok in ("merged", "acquir"))
+        or any(tok in activity_status for tok in ("merged", "acquir"))
         or "8-k 5.01" in milestone_blob
     ):
         return EPISODE_STATE_MERGED
@@ -853,11 +1003,21 @@ def resolve_episode_state(
         or "reversed" in traj_text
         or "unwound" in traj_text
         or any(tok in legacy_res for tok in ("fail", "revers", "unwound"))
+        or "8-k 2.06" in milestone_blob
     ):
         return EPISODE_STATE_REVERSED
 
     if milestones:
         return EPISODE_STATE_8K
+
+    if activity_status:
+        activity_mapped = _EPISODE_STATE_ALIAS_MAP.get(activity_status)
+        if activity_mapped is not None:
+            return activity_mapped
+        if any(tok in activity_status for tok in ("dormant", "stale")):
+            return EPISODE_STATE_DORMANT
+        if any(tok in activity_status for tok in ("active", "ongoing")):
+            return EPISODE_STATE_ACTIVE
 
     end_dt = parse_excel_date(row.get("end_date"))
     if end_dt is not None and reference_date is not None:
@@ -894,6 +1054,30 @@ def _mark_shape_reversed(shape: str) -> str:
     return f"{shape} (reversed)"
 
 
+def _resolve_issuer_subsequent_note(
+    row: Mapping[str, Any],
+    *,
+    existing_text: str | None = None,
+) -> str | None:
+    """Format an issuer-level subsequent event tag (e.g. post-arc bankruptcy) for Trajectory cells."""
+    raw_event = clean_optional_str(row.get("issuer_subsequent_event"))
+    if raw_event is None:
+        term_type = clean_optional_str(row.get("terminal_event_type"))
+        term_date = parse_excel_date(row.get("terminal_event_date"))
+        end_dt = parse_excel_date(row.get("end_date"))
+        if term_type is not None and term_date is not None and (end_dt is None or term_date > end_dt):
+            label = humanize_label(term_type) or term_type
+            raw_event = f"{label} ({term_date.isoformat()})"
+    if raw_event is None:
+        return None
+    note = raw_event if raw_event.lower().startswith("issuer:") else f"Issuer: {raw_event}"
+    if existing_text:
+        low_existing = existing_text.lower()
+        if note.lower() in low_existing or raw_event.lower() in low_existing:
+            return None
+    return note
+
+
 def format_trajectory_and_milestones(
     row: Mapping[str, Any],
     *,
@@ -921,14 +1105,21 @@ def format_trajectory_and_milestones(
             if needs_reversal_tag:
                 head, sep, tail = combined.partition(" · ")
                 marked_head = _mark_shape_reversed(head)
-                return f"{marked_head}{sep}{tail}" if sep else marked_head
-            return combined
+                base_text = f"{marked_head}{sep}{tail}" if sep else marked_head
+            else:
+                base_text = combined
+            issuer_note = _resolve_issuer_subsequent_note(row, existing_text=base_text)
+            return f"{base_text} · {issuer_note}" if issuer_note else base_text
 
     if needs_reversal_tag:
         shape = "Directional Reversal (reversed)" if shape is None else _mark_shape_reversed(shape)
 
     parts = [part for part in (shape, *milestones) if part]
-    return " · ".join(parts) if parts else None
+    base_text = " · ".join(parts) if parts else None
+    issuer_note = _resolve_issuer_subsequent_note(row, existing_text=base_text)
+    if issuer_note is not None:
+        return f"{base_text} · {issuer_note}" if base_text else issuer_note
+    return base_text
 
 
 def format_case_label(row: Mapping[str, Any]) -> str | None:
@@ -1403,38 +1594,117 @@ def _resolve_reference_date(
     return max(observed) if observed else DETERMINISTIC_CREATED_AT.date()
 
 
+_COARSE_UMBRELLA_INDUSTRY_TAGS: frozenset[str] = frozenset(
+    {
+        "manufacturing_industrial",
+        "business_services",
+        "professional_services",
+        "consumer_goods",
+        "technology",
+        "industrials",
+        "services",
+        "other",
+        "unknown",
+        "unclassified",
+    }
+)
+
+
+def _normalize_sic_code(value: Any) -> str | None:
+    """Normalize a 1-to-4-digit SIC code into a 4-digit zero-padded string."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return f"{value:04d}" if 1 <= value <= 9999 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            code = int(value)
+            return f"{code:04d}" if 1 <= code <= 9999 else None
+        return None
+    raw = clean_optional_str(value)
+    if raw is None:
+        return None
+    dec_match = re.fullmatch(r"(\d+)\.0+", raw)
+    if dec_match is not None:
+        raw = dec_match.group(1)
+    if not re.fullmatch(r"\d{1,4}", raw):
+        return None
+    code = int(raw)
+    return f"{code:04d}" if 1 <= code <= 9999 else None
+
+
 def _extract_tag_set(value: Any) -> set[str]:
     """Normalize a string or sequence of snake_case industry tags to a lowercase set."""
     if isinstance(value, str):
         cleaned = clean_optional_str(value)
-        return {cleaned.lower()} if cleaned is not None else set()
+        if cleaned is None:
+            return set()
+        norm = re.sub(r"[\s\-/]+", "_", cleaned.lower()).strip("_")
+        return {norm} if norm else set()
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
         tags: set[str] = set()
         for item in value:
             cleaned = clean_optional_str(item)
             if cleaned is not None:
-                tags.add(cleaned.lower())
+                norm = re.sub(r"[\s\-/]+", "_", cleaned.lower()).strip("_")
+                if norm:
+                    tags.add(norm)
         return tags
     return set()
+
+
+def _first_optional_number(mapping: Mapping[str, Any], keys: Sequence[str]) -> int | float | None:
+    for key in keys:
+        val = optional_number(mapping.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _is_small_scale_analogue(
+    row: Mapping[str, Any],
+    anchor_context: Mapping[str, Any],
+) -> bool:
+    """Return ``True`` when row revenue (<$25M) is sub-scale vs. an institutional anchor (>=$250M)."""
+    anchor_rev = _first_optional_number(
+        anchor_context, ("revenue_m", "anchor_max_revenue_m", "pre_revenue_m")
+    )
+    row_rev = _first_optional_number(row, ("revenue_m", "post_revenue_m", "pre_revenue_m"))
+    if anchor_rev is None or row_rev is None:
+        return False
+    return anchor_rev >= 250.0 and 0 <= row_rev < 25.0
 
 
 def _infer_domain_from_anchor(
     row: Mapping[str, Any],
     anchor_context: Mapping[str, Any] | None,
 ) -> str | None:
-    """Infer ``Direct Peer`` vs ``Outside-Industry`` from SIC/baseline overlap when unset."""
+    """Infer ``Direct Peer`` / ``Outside-Industry`` / ``Small-Scale Analogue`` when unset.
+
+    Requires an exact 4-digit SIC match OR specific (non-umbrella) ``baseline_industry``
+    overlap for ``Direct Peer``. Never lumps unrelated 2-digit SIC prefixes (e.g. ``36xx``).
+    """
     if not anchor_context:
         return None
-    anchor_sic = clean_optional_str(anchor_context.get("sic_code"))
-    row_sic = clean_optional_str(row.get("sic_code"))
-    if anchor_sic and row_sic and len(anchor_sic) >= 2 and len(row_sic) >= 2:
-        return DOMAIN_DIRECT_PEER if anchor_sic[:2] == row_sic[:2] else DOMAIN_OUTSIDE_INDUSTRY
-    anchor_tags = _extract_tag_set(anchor_context.get("baseline_industry"))
-    row_tags = _extract_tag_set(
+    if _is_small_scale_analogue(row, anchor_context):
+        return DOMAIN_SMALL_SCALE
+
+    anchor_sic = _normalize_sic_code(anchor_context.get("sic_code"))
+    row_sic = _normalize_sic_code(row.get("sic_code"))
+    if anchor_sic is not None and row_sic is not None and anchor_sic == row_sic:
+        return DOMAIN_DIRECT_PEER
+
+    raw_anchor_tags = _extract_tag_set(anchor_context.get("baseline_industry"))
+    raw_row_tags = _extract_tag_set(
         row.get("baseline_industry") or row.get("company_baseline_industry")
     )
-    if anchor_tags and row_tags:
-        return DOMAIN_DIRECT_PEER if (anchor_tags & row_tags) else DOMAIN_OUTSIDE_INDUSTRY
+    specific_anchor_tags = raw_anchor_tags - _COARSE_UMBRELLA_INDUSTRY_TAGS
+    specific_row_tags = raw_row_tags - _COARSE_UMBRELLA_INDUSTRY_TAGS
+    if specific_anchor_tags and specific_row_tags and (specific_anchor_tags & specific_row_tags):
+        return DOMAIN_DIRECT_PEER
+
+    if (anchor_sic is not None and row_sic is not None) or (raw_anchor_tags and raw_row_tags):
+        return DOMAIN_OUTSIDE_INDUSTRY
     return None
 
 
@@ -1551,6 +1821,31 @@ def _normalize_arc_record_to_precedent_row(
                 row_text is None or len(detail_text) >= len(row_text)
             ):
                 merged[rich_text_key] = detail_text
+
+        detail_issuer_status = _canonicalize_issuer_status(detail_arc.get("issuer_status"))
+        row_issuer_status = _canonicalize_issuer_status(row.get("issuer_status"))
+        if detail_issuer_status is not None and (
+            row_issuer_status is None
+            or (
+                row_issuer_status == LISTING_ACTIVE_LABEL
+                and detail_issuer_status != LISTING_ACTIVE_LABEL
+            )
+        ):
+            merged["issuer_status"] = detail_issuer_status
+
+    canonical_issuer_status = _canonicalize_issuer_status(merged.get("issuer_status"))
+    if canonical_issuer_status is not None:
+        merged["issuer_status"] = canonical_issuer_status
+
+    for canonical_key in (
+        "activity_status",
+        "terminal_event_type",
+        "terminal_event_date",
+        "issuer_subsequent_event",
+    ):
+        cleaned_val = clean_optional_str(merged.get(canonical_key))
+        if cleaned_val is not None:
+            merged[canonical_key] = cleaned_val
 
     if merged.get("arc_id") is None and merged.get("id") is not None:
         merged["arc_id"] = merged["id"]
@@ -3343,6 +3638,43 @@ class CohortSummarySheet(WorkbookSheet):
         ws.row_dimensions[spacer_row].height = 10
         return total_row, spacer_row + 1
 
+    @staticmethod
+    def _resolve_listing_status_rows(payload: WorkbookPayload) -> tuple[tuple[str, str], ...]:
+        """Build reconciled ``Listing Status Mix`` rows covering every non-blank matrix status."""
+        observed: set[str] = set()
+        for row in payload.precedent_rows:
+            status = resolve_listing_status(
+                row,
+                delisted_arc_ids=payload.delisted_arc_ids,
+                delisted_ciks=payload.delisted_ciks,
+                arc_cik_map=payload.arc_cik_map,
+            )
+            if status is not None:
+                observed.add(status)
+
+        base_labels = {label for label, _note in LISTING_STATUS_CANONICAL_ROWS}
+        if not (observed - base_labels):
+            return LISTING_STATUS_CANONICAL_ROWS
+
+        ordered_labels: list[str] = [
+            label
+            for label in _EXTENDED_LISTING_STATUS_ORDER
+            if label in base_labels or label in observed
+        ]
+        for extra in sorted(observed - set(ordered_labels)):
+            ordered_labels.append(extra)
+
+        return tuple(
+            (
+                label,
+                _EXTENDED_LISTING_STATUS_NOTES.get(
+                    label,
+                    "Factual issuer corporate status — reconcile via 10-digit SEC CIK",
+                ),
+            )
+            for label in ordered_labels
+        )
+
     def _render_listing_status_block(
         self,
         ws: Worksheet,
@@ -3353,9 +3685,10 @@ class CohortSummarySheet(WorkbookSheet):
     ) -> int:
         last = payload.matrix_last_row
         status_col = MATRIX_COLS["listing_status"]
+        status_rows = self._resolve_listing_status_rows(payload)
         header_row = start_row + 1
         first_data_row = start_row + 2
-        total_row = first_data_row + len(LISTING_STATUS_CANONICAL_ROWS)
+        total_row = first_data_row + len(status_rows)
 
         write_subsection_banner(
             ws,
@@ -3376,7 +3709,7 @@ class CohortSummarySheet(WorkbookSheet):
             ),
         )
 
-        for idx, (status_label, note) in enumerate(LISTING_STATUS_CANONICAL_ROWS):
+        for idx, (status_label, note) in enumerate(status_rows):
             r = first_data_row + idx
             zebra = (idx % 2) == 1
             count_formula = (
@@ -3986,7 +4319,7 @@ class PrecedentMatrixSheet(WorkbookSheet):
                 ),
                 LISTING_STATUS_BADGES,
                 min_width=18,
-                max_width=20,
+                max_width=24,
             ),
             "company": TextColumn(
                 "Company",
@@ -5506,8 +5839,12 @@ __all__ = [
     "FMT_PERCENT",
     "FMT_TEXT",
     "FONT_FAMILY",
+    "LISTING_ACQUIRED_DELISTED_LABEL",
     "LISTING_ACTIVE_LABEL",
+    "LISTING_ACTIVE_POST_CH11_LABEL",
+    "LISTING_BANKRUPT_DELISTED_LABEL",
     "LISTING_DELISTED_LABEL",
+    "LISTING_DELISTED_ONLY_LABEL",
     "LISTING_STATUS_BADGES",
     "LISTING_STATUS_CANONICAL_ROWS",
     "MATRIX_COLS",
