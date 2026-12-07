@@ -1559,10 +1559,12 @@ def test_skill_md_arc_finder_schema_and_situation_evidence_triggers() -> None:
     assert "missing_arc_ids" in skill_text
     assert "limit=36" in skill_text
     assert "disclosure_freshness" in skill_text
-    assert "historical_restatement" in skill_text
+    assert "new_disclosure" in skill_text
+    assert "ongoing_arc_update" in skill_text
+    assert "prior_filing_date" in skill_text
     assert "event_timeline" in skill_text
     assert "2–3" in skill_text or "2-3" in skill_text
-    assert "event date" in skill_text.lower() and "filing date" in skill_text.lower()
+    assert "filing date" in skill_text.lower()
 
 
 # ── 8. Domain Parity Repro & Curated arc_finder + get_arc_details Compilation ─
