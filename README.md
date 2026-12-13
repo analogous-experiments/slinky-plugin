@@ -1,16 +1,16 @@
 # Slinky Precedent Research Plugin
 
-Slinky is a structured knowledge base of 100,000+ multi-year corporate episodes across active and delisted public companies. Instead of sifting through disclosures, you can natively search by strategic precedent—finding companies that adopted similar strategic moves, capital-structure shifts, or M&A bets across industries, tracing operational mechanics and exact episode windows to source SEC filings, and optionally inspecting directional pre/post XBRL financials. Defaults to crisp chat synthesis with optional **FactSet/Bloomberg/CapIQ-ready 4-tab `.xlsx` Structural Precedent Comps** workbooks in Claude (`claude.ai`, Claude Desktop, Claude in Excel, Claude Code).
+Slinky is a structured knowledge base of 100,000+ multi-year corporate episodes across active and delisted public companies. Instead of sifting through disclosures, you can natively search by strategic precedent—finding companies that adopted similar strategic moves, capital-structure shifts, or M&A bets across industries, tracing operational mechanics and exact episode windows to source SEC filings, and optionally inspecting directional pre/post XBRL financials. Defaults to crisp chat synthesis with optional **FactSet/Bloomberg/CapIQ-ready 4-tab `.xlsx` Structural Precedent Comps** workbooks in Claude (Claude web, Claude Desktop, Claude in Excel, Claude Code).
 
 ## Requirements & Data Handling
 
-Connects to Slinky's hosted remote MCP server (`https://mcp.slinky.so/mcp`), an OAuth 2.1 Protected Resource Server.
+Connects to Slinky's hosted remote MCP server (an OAuth 2.1 Protected Resource Server).
 
-- **Authentication:** Requires an approved Slinky account. Contains no credentials, API keys, or local scripts. Claude discovers OAuth metadata via `/.well-known/oauth-protected-resource`, registers with PKCE (`S256`), and opens `https://slinky.so/oauth/consent`.
-- **Data Sent:** Structured search parameters (tickers, strategic filters, research prompts) and OAuth bearer token only. No local files or environment variables are transmitted.
-- **Links & Support:** [Privacy Policy](https://slinky.so/privacy) · [Terms of Service](https://slinky.so/terms) · [Setup & Docs](https://slinky.so/mcp/setup) · [aly@anlgs.com](mailto:aly@anlgs.com)
+- **Authentication:** Requires an approved Slinky account and signs in via standard OAuth 2.1 with PKCE (`S256`). No local scripts are bundled.
+- **Data Sent:** Only structured search parameters (tickers, strategic filters, and research prompts) are sent to retrieve read-only public SEC filing records. No local files are read or transmitted.
+- **Links & Policies:** [Privacy Policy](https://slinky.so/privacy) · [Terms of Service](https://slinky.so/terms) · [Setup & Docs](https://slinky.so/mcp/setup)
 
-Maintained by Analogous ([slinky.so](https://slinky.so)).
+Maintained by [Analogous](https://slinky.so).
 
 ## What Slinky Covers
 
@@ -22,7 +22,7 @@ Instead of sifting through raw filings, query Slinky by **strategic precedent**:
 
 ### Remote MCP Server (12 Read-Only Tools & 3 Built-in Prompts)
 
-Bundled via `.mcp.json` (`type: "http"`, `https://mcp.slinky.so/mcp`). All 12 tools are read-only (`readOnlyHint=True`).
+Connects over Streamable HTTP to Slinky's remote MCP server. All 12 tools are read-only (`readOnlyHint=True`).
 
 | Tool | Purpose |
 |------|---------|
@@ -43,11 +43,11 @@ Bundled via `.mcp.json` (`type: "http"`, `https://mcp.slinky.so/mcp`). All 12 to
 
 ### `/slinky:research` Skill
 
-[`skills/research/SKILL.md`](skills/research/SKILL.md) routes three analyst workflows—**`T+1` watchlist triage** (with round-robin per-ticker allocation, event-date vs. filing-date verification, and explicit `truncated` / `per_ticker_counts` metadata), **company/deal stress tests** (using Turbopuffer-backed `arc_finder` as the primary discovery engine, paired with `query_situations_by_predicates` for verbatim filing-level drills, `query_arcs_by_predicates(..., anchor_ticker=..., output_mode="workbook")` for anchored workbook sweeps, and 2–3 arc `get_arc_details` batch chunking with `omitted_arc_ids` checks), and **cross-industry pattern sweeps**—with depth routing:
+The `/slinky:research` skill routes three analyst workflows—**`T+1` watchlist triage** (with round-robin per-ticker allocation, event-date vs. filing-date verification, and explicit `truncated` / `per_ticker_counts` metadata), **company/deal stress tests** (using Turbopuffer-backed `arc_finder` as the primary discovery engine, paired with `query_situations_by_predicates` for verbatim filing-level drills, `query_arcs_by_predicates(..., anchor_ticker=..., output_mode="workbook")` for anchored workbook sweeps, and 2–3 arc `get_arc_details` batch chunking with `omitted_arc_ids` checks), and **cross-industry pattern sweeps**—with depth routing:
 
 - **`chat` (default):** Fast inline prose and compact tables (no `.xlsx` or `.docx`).
 - **`deep` (opt-in):** Unpacks 2–3 contrasting precedents per `get_arc_details` call for a Condition Ledger, Negative Mappings, and Counterfactuals.
-- **`workbook` (opt-in):** Pairs an executive cover note with a **FactSet/Bloomberg/CapIQ-ready 4-tab `<slug>_precedent_comps.xlsx` Structural Precedent Comps** workbook (`Cohort Summary`, `Precedent Matrix`, `Condition Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) compiled cleanly from curated `arc_finder` + `get_arc_details` precedents or anchored `query_arcs_by_predicates` `matrix_export` payloads, with clean tickers (blank when delisted/unmapped), 10-digit CIKs, listing status badges, `Domain` badges (`Direct Peer`, `Outside-Industry`, `Small-Scale Analogue`), native `YYYY-MM-DD` episode windows (`H:I`), factual `Episode State` (`N`, reserving `Reversed / Unwound` strictly for genuine contractions/unwinds/terminations rather than normal strategic shifts), `Trajectory & Milestones` (`O`: collapsed trajectory shape including `(shifted)` for non-reversal pivots + factual Form 8-K badges), `Operational Mechanics` (`P`), and clickable EDGAR links (`R`)—ready to layer terminal add-in formulas directly on top (optionally appending directional KB XBRL columns `S:AA` when requested).
+- **`workbook` (opt-in):** Pairs an executive cover note with a **FactSet/Bloomberg/CapIQ-ready 4-tab Structural Precedent Comps (`.xlsx`)** workbook (`Cohort Summary`, `Precedent Matrix`, `Condition Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) compiled cleanly from curated `arc_finder` + `get_arc_details` precedents or anchored `query_arcs_by_predicates` `matrix_export` payloads, with clean tickers (blank when delisted/unmapped), 10-digit CIKs, listing status badges, `Domain` badges (`Direct Peer`, `Outside-Industry`, `Small-Scale Analogue`), native `YYYY-MM-DD` episode windows (`H:I`), factual `Episode State` (`N`, reserving `Reversed / Unwound` strictly for genuine contractions/unwinds/terminations rather than normal strategic shifts), `Trajectory & Milestones` (`O`: collapsed trajectory shape including `(shifted)` for non-reversal pivots + factual Form 8-K badges), `Operational Mechanics` (`P`), and clickable EDGAR links (`R`)—ready to layer terminal add-in formulas directly on top (optionally appending directional KB XBRL columns `S:AA` when requested).
 
 ---
 
