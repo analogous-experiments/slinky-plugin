@@ -10,7 +10,7 @@
       "name": "slinky",
       "source": "./",
       "description": "Structured knowledge base of SEC filings. Search 100,000+ corporate episodes by strategic precedent across active and delisted public companies—with 10-digit CIKs, episode windows, operational mechanics, and source EDGAR trails ready for Excel.",
-      "version": "0.4.3",
+      "version": "0.4.4",
       "author": {
         "name": "Analogous",
         "url": "https://slinky.so"
