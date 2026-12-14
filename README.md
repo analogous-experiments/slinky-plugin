@@ -32,16 +32,16 @@ npx skills add analogous-experiments/slinky-plugin
 claude mcp add slinky-remote-kb --transport http https://mcp.slinky.so/mcp
 ```
 
-After installing, run `/mcp` (or invoke `/slinky:research SNOW`) to complete one-time OAuth 2.1 + PKCE (`S256`) sign-in on `https://slinky.so/oauth/consent`.
+After installing, run `/mcp` (or invoke `/slinky:research SNOW`) and your MCP client will prompt browser sign-in to your Slinky account via OAuth.
 
 ---
 
-## Requirements & Free Self-Serve Tier
+## Requirements & Data Handling
 
 Connects to Slinky's hosted remote MCP server (`https://mcp.slinky.so/mcp`), an OAuth 2.1 Protected Resource Server (Official MCP Registry manifest: [`server.json`](server.json), identifier `so.slinky/mcp`).
 
-- **Authentication & Free Tier:** Requires a Slinky account — the free self-serve sandbox tier includes **`50` successful tool calls per UTC month with zero credit card required** at [slinky.so/signup](https://slinky.so/signup) (higher-volume / team limits via `aly@anlgs.com`). Signs in via standard OAuth 2.1 with PKCE (`S256`) and Dynamic Client Registration (`https://mcp.slinky.so/.well-known/oauth-protected-resource`); the plugin ships zero credentials or static API keys.
-- **Data Sent:** Only structured search parameters (tickers, strategic filters, and research prompts) are sent to retrieve read-only public SEC filing records.
+- **Authentication & Free Tier:** Your MCP client prompts browser sign-in to your Slinky account via standard OAuth 2.1 with PKCE (`S256`). Free self-serve accounts include **`50` successful tool calls per UTC month with no credit card required** at [slinky.so/signup](https://slinky.so/signup) (higher-volume / team limits via `aly@anlgs.com`). No local scripts are bundled.
+- **Data Sent:** Only structured search parameters (tickers, strategic filters, and research prompts) are sent to retrieve read-only public SEC filing records. No local files are read or transmitted.
 - **Links & Policies:** [Docs & Setup](https://slinky.so/docs) · [Privacy Policy](https://slinky.so/privacy) · [Terms of Service](https://slinky.so/terms) · Maintained by [Analogous](https://slinky.so).
 
 ## What Slinky Covers
@@ -79,14 +79,7 @@ Bundled via [`mcp.json`](mcp.json) / [`.mcp.json`](.mcp.json) (`https://mcp.slin
 
 - **`depth="brief"` (default):** Fast inline prose and compact tables in 1–2 tool calls (no `.xlsx` or `.docx`).
 - **`depth="deep"` (opt-in):** Inline-hydrates 4 contrasting precedents for a Condition Ledger, Negative Mappings, and Counterfactuals.
-- **`depth="workbook"` (opt-in):** Attaches `matrix_export` (`search_precedents`, defaulting `detail_limit=0` since cases are hydrated inside `matrix_export`; pass `detail_limit` explicitly or follow up with `get_case_details` for cover-note quotes) or `wire_rows` (`search_filings`) to compile a 4-tab `<slug>_precedent_comps.xlsx` workbook (`Cohort Summary`, `Precedent Matrix`, `Anchor Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) via [`skills/research/scripts/build_precedent_workbook.py`](skills/research/scripts/build_precedent_workbook.py) (stdlib + `openpyxl`), Claude's spreadsheet sandbox, or natively inside `Claude in Excel`—refusing to emit blank dummy files when zero rows match.
-
-```shell
-python skills/research/scripts/build_precedent_workbook.py \
-  --input payload.json \
-  --output crwv_precedent_comps.xlsx \
-  --conditions-json conditions.json
-```
+- **`depth="workbook"` (opt-in):** Attaches `matrix_export` (`search_precedents`, defaulting `detail_limit=0` since cases are hydrated inside `matrix_export`; pass `detail_limit` explicitly or follow up with `get_case_details` for cover-note quotes) or `wire_rows` (`search_filings`) so your host agent compiles a 4-tab `<slug>_precedent_comps.xlsx` workbook (`Cohort Summary`, `Precedent Matrix`, `Anchor Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) using its built-in spreadsheet / `openpyxl` capability or natively inside `Claude in Excel`—refusing to emit blank dummy files when zero rows match.
 
 ---
 
@@ -99,3 +92,9 @@ python skills/research/scripts/build_precedent_workbook.py \
 /slinky:research How have infrastructure operators fared externalizing internal compute capacity?
 /slinky:research IC teardown and pre-mortem on CRWV
 ```
+
+---
+
+## License & Service Terms
+
+The plugin manifests and skill definitions in this repository are licensed under the [MIT License](LICENSE). Access to the hosted Slinky Knowledge Base and remote MCP service at [slinky.so](https://slinky.so) is governed separately by Slinky's [Terms of Service](https://slinky.so/terms) and [Privacy Policy](https://slinky.so/privacy).

@@ -2,7 +2,6 @@
 name: research
 description: Query Slinky's structured knowledge base of 100,000+ historical corporate episodes for cross-industry strategic precedents, T+1 SEC filing catalysts, M&A/capital-structure stress tests, and IC teardowns—defaulting to crisp chat synthesis (`depth="brief"`) with opt-in `depth="deep"` teardowns or 4-tab `.xlsx` Precedent Matrix workbooks (`depth="workbook"`).
 argument-hint: "[ticker(s), strategic move, deal/structure, sector sweep, or 'this week']"
-allowed-tools: mcp__slinky-remote-kb__search_precedents mcp__slinky-remote-kb__get_company_profile mcp__slinky-remote-kb__get_case_details mcp__slinky-remote-kb__search_filings WebSearch WebFetch Bash
 ---
 
 Run Slinky precedent research for: $ARGUMENTS
@@ -39,11 +38,11 @@ Set `depth` on `search_precedents`, `get_company_profile`, and `search_filings`:
 
 ### 3.1 Opt-In 4-Tab `.xlsx` Workbook (`depth="workbook"`)
 
-When `depth="workbook"` (or an `.xlsx` / matrix is requested) and Python / `.xlsx` execution is available—via `python <plugin_dir>/skills/research/scripts/build_precedent_workbook.py --input <json> --output <slug>_precedent_comps.xlsx [--conditions-json <path>]`, Claude's `openpyxl` sandbox, or Code Interpreter—compile `<slug>_precedent_comps.xlsx` from `matrix_export` or `wire_rows` whenever rows are non-empty, pair with an Executive Cover Note, and remove temporary scratch `.json` inputs afterward:
+When `depth="workbook"` (or an `.xlsx` / matrix is requested) and spreadsheet generation is available—using your built-in spreadsheet / `openpyxl` capability, Code Interpreter, or native sheet tools in `Claude in Excel` / `Copilot in Excel`—compile `<slug>_precedent_comps.xlsx` directly from `search_precedents(depth="workbook")` `matrix_export` or `search_filings(depth="workbook")` `wire_rows` whenever rows are non-empty, paired with a concise Executive Cover Note:
 
 - **Tabs:** `Cohort Summary`, `Precedent Matrix`, Strategy Context Tab (`Anchor Scorecard` | `Sector Breakdown` | `Disclosure Wire`), and `SEC Filing Trail`.
 - **Styling & formulas:** `showGridLines = False`, `#1F3864` navy headers, Blue (`#0000FF`) inputs, Black (`#1A1A1A`) same-sheet `bps`-delta formulas, Green (`#008000`) cross-sheet `=COUNTIF` / `=AVERAGEIFS` formulas strictly separating `FY` from `Standalone Q`, blank (`None`) missing cells, and clickable `=HYPERLINK` EDGAR links.
-- **Guardrails:** **Absence is never zero** (never emit a blank/dummy `.xlsx` on empty rows). Never emit a redundant `.docx` unless explicitly requested. In `Claude in Excel` / `Copilot in Excel`, populate the same 4 tabs natively; in headless / text-only runtimes (or `brief`/`deep` modes), deliver standalone prose cleanly without referencing `.xlsx` files or sandbox scripts.
+- **Guardrails:** **Absence is never zero** (never emit a blank/dummy `.xlsx` on empty rows). Never emit a redundant `.docx` unless explicitly requested. In headless / text-only runtimes (or `brief`/`deep` modes), deliver standalone prose cleanly without referencing `.xlsx` files.
 
 ### 3.2 Deliverable Budgets
 
