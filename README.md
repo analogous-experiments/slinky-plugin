@@ -1,61 +1,101 @@
 # Slinky Precedent Research Plugin
 
-Slinky is a structured knowledge base of 100,000+ multi-year corporate episodes across active and delisted public companies. Instead of sifting through disclosures, you can natively search by strategic precedent—finding companies that adopted similar strategic moves, capital-structure shifts, or M&A bets across industries, tracing operational mechanics and exact episode windows to source SEC filings, and optionally inspecting directional pre/post XBRL financials. Defaults to crisp chat synthesis with optional **FactSet/Bloomberg/CapIQ-ready 4-tab `.xlsx` Structural Precedent Comps** workbooks in Claude (Claude web, Claude Desktop, Claude in Excel, Claude Code).
+Slinky is a structured knowledge base of 100,000+ multi-year corporate episodes across active, acquired, and delisted public companies. Instead of sifting through raw disclosures, search natively by **strategic precedent**—finding companies across industries that attempted similar strategic moves, capital-structure shifts, or M&A bets, inspecting directional pre/post XBRL financials (`FY` vs. `Standalone Q` strictly separated), and tracing every claim to source SEC EDGAR filings. Defaults to crisp chat synthesis (`depth="brief"`) with opt-in `depth="deep"` teardowns or 4-tab `.xlsx` Precedent Matrix workbooks (`depth="workbook"`), without emitting redundant `.docx` summaries.
 
-## Requirements & Data Handling
+## Installing
 
-Connects to Slinky's hosted remote MCP server (an OAuth 2.1 Protected Resource Server).
+### Claude Code
 
-- **Authentication:** Requires an approved Slinky account and signs in via standard OAuth 2.1 with PKCE (`S256`). No local scripts are bundled.
-- **Data Sent:** Only structured search parameters (tickers, strategic filters, and research prompts) are sent to retrieve read-only public SEC filing records. No local files are read or transmitted.
-- **Links & Policies:** [Privacy Policy](https://slinky.so/privacy) · [Terms of Service](https://slinky.so/terms) · [Setup & Docs](https://slinky.so/mcp/setup)
+```shell
+# Direct 1-command install (Claude Code v2.1.292+)
+claude plugin install slinky --marketplace analogous-experiments/slinky-plugin
 
-Maintained by [Analogous](https://slinky.so).
+# Universal shell install (all Claude Code versions with plugin support)
+claude plugin marketplace add analogous-experiments/slinky-plugin && claude plugin install slinky@slinky
+```
+
+Or inside an active Claude Code session (v2.1.275+):
+
+```text
+/plugin install slinky --marketplace analogous-experiments/slinky-plugin
+```
+
+### Universal Agent Skills CLI (`skills`)
+
+```shell
+npx skills add analogous-experiments/slinky-plugin
+```
+
+### MCP Server Only (Any Streamable HTTP Client)
+
+```shell
+claude mcp add slinky-remote-kb --transport http https://mcp.slinky.so/mcp
+```
+
+After installing, run `/mcp` (or invoke `/slinky:research SNOW`) to complete one-time OAuth 2.1 + PKCE (`S256`) sign-in on `https://slinky.so/oauth/consent`.
+
+---
+
+## Requirements & Free Self-Serve Tier
+
+Connects to Slinky's hosted remote MCP server (`https://mcp.slinky.so/mcp`), an OAuth 2.1 Protected Resource Server (Official MCP Registry manifest: [`server.json`](server.json), identifier `so.slinky/mcp`).
+
+- **Authentication & Free Tier:** Requires a Slinky account — the free self-serve sandbox tier includes **`50` successful tool calls per UTC month with zero credit card required** at [slinky.so/signup](https://slinky.so/signup) (higher-volume / team limits via `aly@anlgs.com`). Signs in via standard OAuth 2.1 with PKCE (`S256`) and Dynamic Client Registration (`https://mcp.slinky.so/.well-known/oauth-protected-resource`); the plugin ships zero credentials or static API keys.
+- **Data Sent:** Only structured search parameters (tickers, strategic filters, and research prompts) are sent to retrieve read-only public SEC filing records.
+- **Links & Policies:** [Docs & Setup](https://slinky.so/docs) · [Privacy Policy](https://slinky.so/privacy) · [Terms of Service](https://slinky.so/terms) · Maintained by [Analogous](https://slinky.so).
 
 ## What Slinky Covers
 
-Instead of sifting through raw filings, query Slinky by **strategic precedent**: build cross-industry rosters of active and delisted companies that attempted similar strategic moves, capital-structure shifts, or M&A bets—complete with clean tickers, 10-digit zero-padded SEC CIKs, native `YYYY-MM-DD` episode date windows, factual episode states, collapsed trajectory shapes, Form 8-K material milestones, operational mechanics, clickable EDGAR provenance trails ready for FactSet/Bloomberg/CapIQ add-in formulas, and optional directional pre/post XBRL financials (`FY` and standalone `Q` reported separately). Slinky does not provide live market quotes, consensus estimates, or price targets.
+Query Slinky by **strategic precedent** across active, acquired, and delisted SEC filers (2015–present, `T+1` cadence across Forms `8-K`, `10-Q`, and `10-K`): clean tickers, 10-digit SEC CIKs, episode windows, operational mechanics, clickable EDGAR provenance trails, and directional pre/post XBRL financials (`FY` and `Standalone Q` reported separately). Slinky does not provide live market quotes, consensus estimates, or price targets.
 
 ---
 
 ## Components
 
-### Remote MCP Server (12 Read-Only Tools & 3 Built-in Prompts)
+### Remote MCP Server (4 Decoupled Read-Only KB Tools + 1 Resource)
 
-Connects over Streamable HTTP to Slinky's remote MCP server. All 12 tools are read-only (`readOnlyHint=True`).
+Bundled via [`mcp.json`](mcp.json) / [`.mcp.json`](.mcp.json) (`https://mcp.slinky.so/mcp`). Every default tool exposes a human-readable `title` and read-only annotations (`readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=True`, `openWorldHint=False`).
 
 | Tool | Purpose |
 |------|---------|
-| `query_arcs_by_predicates` | Anchored workbook/matrix exports (`output_mode`: `chat` / `workbook` / `deep`, Turbopuffer anchored ranking, and optional `matrix_export`) and explicit structural filtering by mechanism, execution vehicle, catalyst, intent, or ticker |
-| `query_situations_by_predicates` | Verbatim filing-level SEC and news situations filtered by `keyword`, `strategic_intent`, `situation_kind`, and tickers (e.g., covenant waivers, commissioning delays, 363 sales, contract manufacturing) |
-| `query_canonicals_by_predicates` | Supporting cohort index of recurring structural patterns ranked by matching case count |
-| `list_predicate_vocabulary` | Enumerate active `v3` controlled filter vocabularies and aliases |
-| `arc_finder` | Primary Turbopuffer-backed discovery engine for anchored and unanchored cross-industry precedents via operational mechanics free-text + optional `target_industry` / `filter_industries` and progressive facets |
-| `get_arc_details` | Full episode record for 1 ID or a batch of up to 6 `arc_ids`: chronological filings, quotes, EDGAR links, and unpooled `FY` vs. standalone `Q` financials |
-| `search_canonical_patterns` | Natural-language search over recurring cross-industry strategic patterns (supporting cohort index alongside predicate queries) |
-| `find_pattern_exemplars` | Exemplar companies and documented filing trajectories for a structural pattern |
-| `get_situations_by_pattern` | Filing and news situations belonging to a pattern |
-| `get_company_history` | Unified multi-year strategic history for a company name or ticker |
-| `get_recent_news_situations` | Recent `T+1` SEC filing disclosures with procedural noise filtering, round-robin multi-ticker watchlist allocation, and optional wire export |
-| `search_company_pages` | Semantic search over archived company foundational pages |
+| `search_precedents` | Unified free-text, anchor-company, peer-basket, and structured precedent search (`mechanism`, `execution_vehicle`, `catalyst`, `strategic_intent`, `outcome`, `condition_only`, `pattern_id`, `subject_industries` vs. `restrict_to_industries`) with cohort outcome mix (`cohort_scope`: `full_cohort` \| `retrieved_sample`), automatic Direct Peer vs. Outside-Industry tagging, objective diverse top-K inline hydration (`depth`: `brief` / `deep` / `workbook`), and `matrix_export` in workbook mode |
+| `get_company_profile` | Single-call strategic profile scoped to one issuer CIK (covering active, acquired, and delisted companies): historical cases with top-K inline details (`depth`: `brief` / `deep`), unpooled `FY` vs. `Standalone Q` financial snapshots, and recent non-procedural `T+1` SEC filings |
+| `get_case_details` | Targeted deep-dive for a batch of 1–6 `case_ids`: chronological filing milestones, verbatim quotes, EDGAR links, resolution evidence, and raw unpooled `FY` vs. `Standalone Q` financial rows |
+| `search_filings` | Recent `T+1` SEC filing catalyst feed and scoped disclosure search (`days_back`, `companies`, `industries`, `situation_kind`, `strategic_intent`, `keyword`) with procedural noise filtering enabled by default (`depth`: `brief` / `deep` / `workbook`; attaches `wire_rows` in workbook mode) |
 
-**Built-in MCP prompts:** `stress_test_company`, `precedent_cohort_sweep`, `watchlist_triage` (each supports `output_mode`: `chat` | `workbook` | `deep`).
+**MCP Resource:** `slinky://taxonomy` — zero-cost reference resource serving active `v3` controlled filter vocabularies, industry/business-model taxonomies, and condition-episode guidance without consuming monthly tool quota.
 
-### `/slinky:research` Skill
+### Built-in MCP Prompts
 
-The `/slinky:research` skill routes three analyst workflows—**`T+1` watchlist triage** (with round-robin per-ticker allocation, event-date vs. filing-date verification, and explicit `truncated` / `per_ticker_counts` metadata), **company/deal stress tests** (using Turbopuffer-backed `arc_finder` as the primary discovery engine, paired with `query_situations_by_predicates` for verbatim filing-level drills, `query_arcs_by_predicates(..., anchor_ticker=..., output_mode="workbook")` for anchored workbook sweeps, and 2–3 arc `get_arc_details` batch chunking with `omitted_arc_ids` checks), and **cross-industry pattern sweeps**—with depth routing:
+| Prompt | Arguments | Purpose |
+|--------|-----------|---------|
+| `stress_test_company` | `ticker_or_company`, `thesis_or_move=""`, `depth="brief"` | Stress-test a company's move, deal, or capital structure against cross-industry precedents |
+| `precedent_cohort_sweep` | `strategic_pattern`, `depth="brief"` | Top-down cross-industry sweep comparing enabling vs. breakdown conditions |
+| `watchlist_triage` | `tickers=""`, `days_back=14`, `depth="brief"` | Triage recent `T+1` filing catalysts across a watchlist ranked by precedent depth |
 
-- **`chat` (default):** Fast inline prose and compact tables (no `.xlsx` or `.docx`).
-- **`deep` (opt-in):** Unpacks 2–3 contrasting precedents per `get_arc_details` call for a Condition Ledger, Negative Mappings, and Counterfactuals.
-- **`workbook` (opt-in):** Pairs an executive cover note with a **FactSet/Bloomberg/CapIQ-ready 4-tab Structural Precedent Comps (`.xlsx`)** workbook (`Cohort Summary`, `Precedent Matrix`, `Condition Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) compiled cleanly from curated `arc_finder` + `get_arc_details` precedents or anchored `query_arcs_by_predicates` `matrix_export` payloads, with clean tickers (blank when delisted/unmapped), 10-digit CIKs, listing status badges, `Domain` badges (`Direct Peer`, `Outside-Industry`, `Small-Scale Analogue`), native `YYYY-MM-DD` episode windows (`H:I`), factual `Episode State` (`N`, reserving `Reversed / Unwound` strictly for genuine contractions/unwinds/terminations rather than normal strategic shifts), `Trajectory & Milestones` (`O`: collapsed trajectory shape including `(shifted)` for non-reversal pivots + factual Form 8-K badges), `Operational Mechanics` (`P`), and clickable EDGAR links (`R`)—ready to layer terminal add-in formulas directly on top (optionally appending directional KB XBRL columns `S:AA` when requested).
+### `/slinky:research` Skill & Optional 4-Tab `.xlsx` Workbook
+
+[`skills/research/SKILL.md`](skills/research/SKILL.md) unifies **Mode A (`T+1` watchlist triage)**, **Mode B (company/deal stress tests)**, and **Mode C (cross-industry pattern sweeps)**:
+
+- **`depth="brief"` (default):** Fast inline prose and compact tables in 1–2 tool calls (no `.xlsx` or `.docx`).
+- **`depth="deep"` (opt-in):** Inline-hydrates 4 contrasting precedents for a Condition Ledger, Negative Mappings, and Counterfactuals.
+- **`depth="workbook"` (opt-in):** Attaches `matrix_export` (`search_precedents`, defaulting `detail_limit=0` since cases are hydrated inside `matrix_export`; pass `detail_limit` explicitly or follow up with `get_case_details` for cover-note quotes) or `wire_rows` (`search_filings`) to compile a 4-tab `<slug>_precedent_comps.xlsx` workbook (`Cohort Summary`, `Precedent Matrix`, `Anchor Scorecard` / `Sector Breakdown` / `Disclosure Wire`, and `SEC Filing Trail`) via [`skills/research/scripts/build_precedent_workbook.py`](skills/research/scripts/build_precedent_workbook.py) (stdlib + `openpyxl`), Claude's spreadsheet sandbox, or natively inside `Claude in Excel`—refusing to emit blank dummy files when zero rows match.
+
+```shell
+python skills/research/scripts/build_precedent_workbook.py \
+  --input payload.json \
+  --output crwv_precedent_comps.xlsx \
+  --conditions-json conditions.json
+```
 
 ---
 
-## Examples
+## Quick-Start Examples
 
 ```text
 /slinky:research this week
 /slinky:research SNOW, CRWV, WYFI last 14 days
 /slinky:research Stress-test CRWV funding GPU capex with long-term leases under high leverage
 /slinky:research How have infrastructure operators fared externalizing internal compute capacity?
+/slinky:research IC teardown and pre-mortem on CRWV
 ```

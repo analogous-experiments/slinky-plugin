@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "so.slinky/mcp",
+  "title": "Slinky Remote KB",
+  "description": "SEC-filing historical precedents, corporate episodes, and pre/post financials over MCP.",
+  "version": "0.5.0",
+  "websiteUrl": "https://slinky.so/docs/mcp",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/analogous-experiments/slinky-plugin/main/.claude-plugin/icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "512x512"
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.slinky.so/mcp"
+    }
+  ]
+}

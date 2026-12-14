@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "slinky",
+  "version": "0.5.0",
+  "description": "Structured knowledge base of SEC filings. Search 100,000+ corporate episodes by strategic precedent across active and delisted public companies—with 10-digit CIKs, episode windows, operational mechanics, and source EDGAR trails ready for Excel.",
+  "author": {
+    "name": "Analogous",
+    "url": "https://slinky.so"
+  },
+  "homepage": "https://slinky.so",
+  "repository": "https://github.com/analogous-experiments/slinky-plugin",
+  "license": "MIT",
+  "keywords": [
+    "precedent-research",
+    "financial-analysis",
+    "sec-filings",
+    "due-diligence",
+    "excel",
+    "mcp"
+  ]
+}
